@@ -10,6 +10,7 @@ from src.getseasonep import SeasonEpisodeManager
 from src.meta import Meta
 from src.trackers.UNIT3D import UNIT3D
 from src.trackers.UNIT3D.rockethd import RocketHD
+from src.video import VideoManager
 
 
 def _meta(episodes, **kwargs):
@@ -160,6 +161,34 @@ def test_complete_pack_clears_old_marker_and_does_not_prompt(manager, monkeypatc
     monkeypatch.setattr(getseasonep, "prompt_in_thread", prompt)
     meta = _meta(range(1, 11), tvdb_id=123, season_pack_incomplete=True)
     asyncio.run(manager.check_season_pack_completeness(meta))
+    assert meta.season_pack_incomplete is False
+    prompt.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "episode_name",
+    ["Samples.1080p.WEB-DL.H.264-TESTGROUP", "The.Sample.1080p.WEB-DL.H.264-TESTGROUP"],
+)
+def test_pack_with_sample_in_episode_title_is_complete(manager, monkeypatch, tmp_path, episode_name):
+    prompt = AsyncMock(return_value="y")
+    monkeypatch.setattr(getseasonep, "prompt_in_thread", prompt)
+    meta = _meta(range(1, 11), tvdb_id=123)
+    meta.filelist[7] = f"Example.Show.S03E08.{episode_name}.mkv"
+    root = tmp_path.resolve()
+    episodes = [root / filename for filename in meta.filelist]
+    samples = [
+        root / "Sample.mkv",
+        root / f"sample.{episodes[7].name.lower()}",
+        root / "Example.Show.S03E08.1080p.WEB-DL.H.264-TESTGROUP.sample.mkv",
+        root / "Example.Show.S03E08.1080p.WEB-DL.H.264_SaMpLe-TESTGROUP.mkv",
+    ]
+    for path in [*episodes, *samples]:
+        path.touch()
+
+    _, meta.filelist = asyncio.run(VideoManager().get_video(str(root)))
+    asyncio.run(manager.check_season_pack_completeness(meta))
+
+    assert meta.filelist == [str(path) for path in episodes]
     assert meta.season_pack_incomplete is False
     prompt.assert_not_awaited()
 

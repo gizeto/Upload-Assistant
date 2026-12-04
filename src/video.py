@@ -26,6 +26,30 @@ def _is_any_list(val: object) -> TypeIs[list[Any]]:
     return isinstance(val, list)
 
 
+def _is_sample_video(path: Path, video_names: set[tuple[Path, str]]) -> bool:
+    stem = path.stem
+    if "!sample" in stem.lower():
+        return False
+
+    # Treat underscores as word boundaries while preserving match offsets.
+    search_stem = stem.replace("_", " ")
+    before_group, _, group = stem.rpartition("-")
+    for match in re.finditer(r"\bsample\b", search_stem, re.IGNORECASE):
+        if match.end() == len(stem):
+            return True
+        if group and match.end() == len(before_group):
+            return True
+        if match.start() == 0:
+            if stem[match.end()] != ".":
+                return True
+            # A leading Sample. can be part of the title.
+            main_name = path.name[match.end() + 1 :].casefold()
+            if (path.parent, main_name) in video_names:
+                return True
+
+    return False
+
+
 class VideoManager:
     async def get_uhd(self, type: str, guess: Any, resolution: str, path: str) -> str:
         guess_dict = cast(dict[str, Any], guess)
@@ -178,13 +202,10 @@ class VideoManager:
                 logger.error(f"[bold red]Unable to read {failed_path}: {error}[/bold red]")
                 entries = []
 
-            for entry in entries:
-                fname_lower = entry.name.lower()
-                if entry.suffix.lower() not in VIDEO_EXTENSIONS:
-                    continue
-
-                # Skip obvious sample files unless explicitly marked with !sample
-                if "sample" in fname_lower and "!sample" not in fname_lower:
+            videos = [entry for entry in entries if entry.suffix.lower() in VIDEO_EXTENSIONS]
+            video_names = {(entry.parent, entry.name.casefold()) for entry in videos}
+            for entry in videos:
+                if _is_sample_video(entry, video_names):
                     continue
 
                 # Preserve the release layout when an episode is a symlink.
@@ -193,27 +214,6 @@ class VideoManager:
             filelist = sorted(filelist)
             if filelist:
                 logger.debug(f"[blue]Found {len(filelist)} video files in directory.[/blue]")
-            if len(filelist) > 1:
-                for f in list(filelist):
-                    if "sample" in Path(f).name.lower() and "!sample" not in Path(f).name.lower():
-                        logger.info("[green]Filelist:[/green]")
-                        for tf in filelist:
-                            logger.info(f"[cyan]{tf}")
-                        logger.info(f"[bold red]Possible sample file detected in filelist!: [yellow]{f}")
-                        try:
-                            with webui_events.field_prompt(
-                                "Sample file detected",
-                                {"Sample file": f, "Files": f"{len(filelist)} files"},
-                                hint="A possible sample file was detected in the file list.",
-                            ):
-                                remove_sample = cli_ui.ask_yes_no("Do you want to remove it?", default=True)
-                            if remove_sample:
-                                filelist.remove(f)
-                        except EOFError:
-                            logger.info("\n[red]Exiting on user request (Ctrl+C)[/red]")
-                            await cleanup_manager.cleanup()
-                            cleanup_manager.reset_terminal()
-                            sys.exit(1)
             for file in filelist:
                 if any(tag in file for tag in ["{tmdb-", "{imdb-", "{tvdb-"]):
                     logger.info(f"[bold red]This looks like some *arr renamed file which is not allowed: [yellow]{file}")

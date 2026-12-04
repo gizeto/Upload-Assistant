@@ -40,6 +40,14 @@ def test_uppercase_avi_extension_and_explicit_sample_override(tmp_path):
     assert asyncio.run(VideoManager().get_video(str(tmp_path))) == (str(video.resolve()), [str(video.resolve())])
 
 
+def test_discovery_keeps_movie_title_starting_with_sample(tmp_path):
+    video = tmp_path / "Sample.Story.2015.1080p.WEB.x264-TESTGROUP.mkv"
+    video.touch()
+    (tmp_path / f"{video.stem.lower()}.sample.mkv").touch()
+
+    assert asyncio.run(VideoManager().get_video(str(tmp_path))) == (str(video.resolve()), [str(video.resolve())])
+
+
 @pytest.mark.parametrize("sort_by_size", [False, True])
 def test_video_discovery_ignores_macos_sidecars(tmp_path, sort_by_size):
     video = tmp_path / "movie.2000.mkv"

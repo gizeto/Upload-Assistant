@@ -19,6 +19,10 @@ _TECHNICAL_HYPHEN_PREFIXES = {"blu", "dts", "web"}
 # hyphen does, the hyphen belongs to the title (e.g. "X-Men.2000.1080p...") and
 # the release has no group.
 _RELEASE_DETAIL_TOKEN = re.compile(r"(?:^|[ .])(?:(?:19|20)\d{2}|\d{3,4}[pi])(?=$|[ .])", re.IGNORECASE)
+_STANDARD_GROUP = re.compile(
+    r"(?<=-)((?!\s*(?:WEB-DL|Blu-ray|H-264|H-265))(?:\W|\b)(?!(?:\d{3,4}[ip]))(?!\d+\b)(?:\W|\b)([\w .]+?))(?:\[.+\])?(?:\))?(?:\s\[.+\])?$"
+)
+_IGNORED_GROUP_TAGS = {"hd.ma.5.1", "untouched", "dual", "multi"}
 
 # Trailing bracket/parenthesis forms the generic group regex also accepts.
 _GROUP_SUFFIX = r"(?:\[.+\])?\)?(?:\s\[.+\])?$"
@@ -54,6 +58,7 @@ async def get_tag(video: str, meta: Meta, season_pack_check: bool = False) -> st
     # Using regex from cross-seed (https://github.com/cross-seed/cross-seed/tree/master?tab=Apache-2.0-1-ov-file)
     release_group = None
     matched_anime = False
+    group_source = Path(video).name
 
     # Try specialized regex patterns first
     if meta.anime:
@@ -73,7 +78,7 @@ async def get_tag(video: str, meta: Meta, season_pack_check: bool = False) -> st
             basename_stripped = meta.uuid
         else:
             # If video is a file, use the filename without extension
-            basename_no_path = Path(video).name
+            basename_no_path = group_source
             name, ext = Path(basename_no_path).stem, Path(basename_no_path).suffix
             # If the extension contains a hyphen, it's not a real extension
             basename_stripped = basename_no_path if ext and "-" in ext else name
@@ -105,6 +110,7 @@ async def get_tag(video: str, meta: Meta, season_pack_check: bool = False) -> st
         name, ext = Path(basename_stripped).stem, Path(basename_stripped).suffix
         if ext.lower() in known_extensions:
             basename_stripped = name
+        group_source = basename_stripped
 
         # Groups the generic regex cannot read are matched explicitly, so
         # technical suffixes and arbitrary trailing punctuation never become groups.
@@ -112,13 +118,7 @@ async def get_tag(video: str, meta: Meta, season_pack_check: bool = False) -> st
         if release_group:
             logger.debug(f"Non-standard group match: {release_group}")
 
-        non_anime_match = (
-            None
-            if release_group
-            else re.search(
-                r"(?<=-)((?!\s*(?:WEB-DL|Blu-ray|H-264|H-265))(?:\W|\b)(?!(?:\d{3,4}[ip]))(?!\d+\b)(?:\W|\b)([\w .]+?))(?:\[.+\])?(?:\))?(?:\s\[.+\])?$", basename_stripped
-            )
-        )
+        non_anime_match = None if release_group else _STANDARD_GROUP.search(basename_stripped)
         if non_anime_match:
             release_group = non_anime_match.group(1).strip()
             hyphen_idx = non_anime_match.start() - 1
@@ -192,8 +192,10 @@ async def get_tag(video: str, meta: Meta, season_pack_check: bool = False) -> st
         tag = ""
 
     # Remove generic "no group" tags and audio-language markers (e.g. "-DUAL")
-    if tag and tag[1:].lower() in ["hd.ma.5.1", "untouched", "dual", "multi"]:
-        tag = ""
+    if tag and tag[1:].lower() in _IGNORED_GROUP_TAGS:
+        if tag == "-UNTOUCHED" and (group_source.endswith(tag) or Path(group_source).stem.endswith(tag)):
+            return tag
+        return ""
 
     return tag
 

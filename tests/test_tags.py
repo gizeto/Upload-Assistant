@@ -101,6 +101,50 @@ async def test_audio_language_markers_are_not_release_groups(filename):
     assert tag == ""
 
 
+@pytest.mark.parametrize(
+    ("name", "disc"),
+    [
+        ("Example.Film.1986.COMPLETE.BLURAY-UNTOUCHED", ""),
+        ("Example.Film.1986.COMPLETE.BLURAY-UNTOUCHED", "BDMV"),
+        ("Example.Film.2024.COMPLETE.UHD.BLURAY-UNTOUCHED.mkv", "BDMV"),
+        ("Example.Film.2024.COMPLETE.UHD.BLURAY-UNTOUCHED.ISO", "BDMV"),
+        ("Example.Film.2024.1080p.BluRay-UNTOUCHED.mkv", ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_uppercase_untouched_suffix_is_group(name, disc):
+    assert await get_tag(name, Meta(category="MOVIE", is_disc=disc, uuid=name)) == "-UNTOUCHED"
+
+
+@pytest.mark.asyncio
+async def test_bdmv_untouched_requires_detected_group(monkeypatch):
+    monkeypatch.setattr("src.tags.guessit_fn", lambda _: {})
+    name = "Example.Film.2024.COMPLETE.BLURAY-UNTOUCHED"
+    assert await get_tag(name, Meta(category="MOVIE", is_disc="BDMV", uuid=name)) == ""
+
+
+@pytest.mark.asyncio
+async def test_explicit_anime_group_precedes_untouched_suffix():
+    name = "[FICTIONAL] Example.Film.1986.COMPLETE.BLURAY-UNTOUCHED.mkv"
+    assert await get_tag(name, Meta(category="MOVIE", anime=True, uuid=name)) == "-FICTIONAL"
+
+
+@pytest.mark.parametrize("disc", ["", "BDMV"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Example Film Digital Remastered Bluray Untouched",
+        "Example Film 1963 - Untouched",
+        "Example.Film.2024.COMPLETE.BLURAY - Untouched",
+        "Example.Film.2024.COMPLETE.BLURAY - UNTOUCHED",
+        "Example.Film.2024.COMPLETE.BLURAY-untouched",
+    ],
+)
+@pytest.mark.asyncio
+async def test_descriptive_untouched_has_no_group(name, disc):
+    assert await get_tag(name, Meta(category="MOVIE", is_disc=disc, uuid=name)) == ""
+
+
 @pytest.mark.asyncio
 async def test_dts_hd_audio_is_not_treated_as_a_release_group():
     filename = "Example Movie 2005 1080p BluRay REMUX AVC DTS-HD MA 5.1.mkv"
