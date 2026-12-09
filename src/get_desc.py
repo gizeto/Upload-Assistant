@@ -7,6 +7,7 @@ import math
 import os
 import re
 import urllib.parse
+from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -15,23 +16,27 @@ from urllib.parse import ParseResult, urlsplit
 import aiofiles
 import httpx
 import langcodes
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, Tag
+from bs4.element import NavigableString
 from jinja2 import Template
 from langcodes.tag_parser import LanguageTagError
 
+from src import language_names
 from src.audible import build_audible_author_url, resolve_audible_url
 from src.bbcode import BBCODE
 from src.bluray_com import ensure_release_subheader
-from src.cogs.redaction import PathAwareEncoder
 from src.console import logger
-from src.description_languages import COMMON_LABELS, GAME_LABELS, MUSIC_LABELS, get_book_labels, get_labels
+from src.description_languages import COMMON_LABELS, GAME_LABELS, MUSIC_LABELS, XXX_LABELS, get_book_labels, get_labels
 from src.description_review import apply_saved_draft
 from src.languages import languages_manager
 from src.mediainfo import MediaInfo
 from src.meta import Meta
+from src.meta_file import write_meta_file
 from src.music.analyzer import RIPPER_LOG_RE, read_rip_log
+from src.release_locks import release_image_lock
 from src.screenshot_manifest import files as manifest_files
 from src.takescreens import TakeScreensManager
+from src.temp_paths import release_temp_dir
 from src.tracker_images import get_tracker_image_collection, has_tracker_image_collection
 from src.trackers.common import Common
 from src.uploadscreens import UploadScreensManager
@@ -147,7 +152,7 @@ def _clean_description_text(value: Any) -> str:
     return text.replace(r"\"", '"').replace(r"\/", "/")
 
 
-def _book_overview_to_bbcode(value: str) -> str:
+def book_overview_to_bbcode(value: str) -> str:
     """Preserve useful HTML formatting in book synopses from any source."""
     soup = BeautifulSoup(_clean_description_text(value), "html.parser")
 
@@ -198,6 +203,29 @@ def _format_game_duration(seconds: Any) -> str:
     if hours:
         return f"{hours}h"
     return f"{minutes}m"
+
+
+# Pack descriptions show each file's MediaInfo once per tracker. Keyed by the
+# file's identity, so an edited file is parsed again.
+_pack_mediainfo_cache: dict[tuple[str, int, int], str] = {}
+_PACK_MEDIAINFO_CACHE_LIMIT = 256
+
+
+async def _pack_file_mediainfo(path: str) -> str:
+    """Return a pack file's MediaInfo text without blocking the event loop."""
+    try:
+        stat = Path(path).stat()
+        key: tuple[str, int, int] | None = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _pack_mediainfo_cache:
+        return _pack_mediainfo_cache[key]
+    mi_dump = str(await asyncio.to_thread(MediaInfo.parse, path, output="STRING", full=False, mediainfo_options={"inform_version": "1"}))
+    if key is not None:
+        if len(_pack_mediainfo_cache) >= _PACK_MEDIAINFO_CACHE_LIMIT:
+            _pack_mediainfo_cache.clear()
+        _pack_mediainfo_cache[key] = mi_dump
+    return mi_dump
 
 
 async def gen_desc(
@@ -401,6 +429,13 @@ class DescriptionBuilder:
             except ValueError, TypeError:
                 return 0
 
+    @staticmethod
+    def _reviewed_group_count(meta: Meta, group: str, multi_screens: int) -> int:
+        """Frames to host for an extra disc or playlist; the review can add or remove some."""
+        from src.screenshot_review import group_target_count
+
+        return group_target_count(release_temp_dir(meta.base_dir, meta.uuid), group, multi_screens)
+
     def _get_tag_override(self, key: str, meta: Meta | None) -> Any:
         """Return a tag-specific value, preserving false and zero overrides."""
         tag_value = getattr(meta, "tag", "")
@@ -411,19 +446,22 @@ class DescriptionBuilder:
         if not tag:
             return None
 
-        default_config = self.config.get("DEFAULT", {})
+        default_config: object = self.config.get("DEFAULT", {})
         config_sources = (self.tracker_config, default_config)
         for config_source in config_sources:
             if not isinstance(config_source, dict):
                 continue
-            tag_overrides = config_source.get("tag_overrides", {})
-            if not isinstance(tag_overrides, dict):
+            cs_dict = cast(dict[str, Any], config_source)
+            raw_overrides: object = cs_dict.get("tag_overrides", {})
+            if not isinstance(raw_overrides, dict):
                 continue
-            for configured_tag, overrides in tag_overrides.items():
+            tag_overrides_dict = cast(dict[str, Any], raw_overrides)
+            for configured_tag, overrides in tag_overrides_dict.items():
                 if str(configured_tag).strip().lstrip("-").casefold() != tag or not isinstance(overrides, dict):
                     continue
-                if key in overrides and overrides[key] is not None:
-                    return overrides[key]
+                overrides_dict = cast(dict[str, Any], overrides)
+                if key in overrides_dict and overrides_dict[key] is not None:
+                    return overrides_dict[key]
 
         return None
 
@@ -505,7 +543,7 @@ class DescriptionBuilder:
         pattern = re.compile(self._block_regex(headers), re.IGNORECASE)
         keep = 0 if replacing else 1
         matches = list(pattern.finditer(text))
-        pieces = []
+        pieces: list[str] = []
         cursor = 0
         for match in matches[keep:]:
             pieces.append(text[cursor : match.start()])
@@ -698,7 +736,7 @@ class DescriptionBuilder:
         raw_tracks = mediainfo.get("media", {}).get("track", [])
         if not isinstance(raw_tracks, list):
             return ""
-        tracks = [track for track in raw_tracks if isinstance(track, dict)]
+        tracks: list[dict[str, Any]] = [cast(dict[str, Any], track) for track in cast(list[object], raw_tracks) if isinstance(track, dict)]
 
         def value(track: dict[str, Any], key: str) -> str:
             field = track.get(key, "")
@@ -711,8 +749,8 @@ class DescriptionBuilder:
                 return ""
             hours, milliseconds = divmod(milliseconds, 3_600_000)
             minutes, milliseconds = divmod(milliseconds, 60_000)
-            seconds, milliseconds = divmod(milliseconds, 1000)
-            return f"{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}"
+            secs, milliseconds = divmod(milliseconds, 1000)
+            return f"{hours:02}:{minutes:02}:{secs:02}.{milliseconds:03}"
 
         def format_size(bytes_value: str) -> str:
             try:
@@ -742,7 +780,7 @@ class DescriptionBuilder:
                 return ""
             try:
                 parsed = langcodes.Language.get(language)
-                name = parsed.language_name("en")
+                name = language_names.language_name(parsed, "en")
                 return f"{name} ({parsed.territory})" if parsed.territory else name
             except LanguageTagError:
                 return language
@@ -752,7 +790,7 @@ class DescriptionBuilder:
             return ""
 
         filename = Path(value(general, "CompleteName") or video_file).stem
-        output = [
+        output: list[str] = [
             filename,
             "",
             "---GENERAL----",
@@ -971,6 +1009,38 @@ class DescriptionBuilder:
         desc_parts.append("[/center]\n")
         return "".join(desc_parts)
 
+    def _build_xxx_desc_section(self, meta: Meta, max_tags: int = 30) -> str:
+        """Studio, date, performers, tags, runtime and synopsis of an XXX release."""
+        if meta.category != "XXX":
+            return ""
+        labels = get_labels(XXX_LABELS, self.language)
+        release = meta.xxx_match if isinstance(meta.xxx_match, dict) else {}
+        rows: list[tuple[str, str]] = []
+        if meta.publisher:
+            rows.append((labels["studio"], _safe_game_field(meta.publisher)))
+        network = _safe_game_field(release.get("network"))
+        if network and network.casefold() != str(meta.publisher or "").casefold():
+            rows.append((labels["network"], network))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(meta.release_date or "")):
+            rows.append((labels["release_date"], meta.release_date))
+        if meta.cast:
+            rows.append((labels["performers"], ", ".join(_safe_game_field(name) for name in meta.cast)))
+        tags = [_safe_game_field(tag) for tag in meta.keywords or [] if _safe_game_field(tag)]
+        if tags:
+            rows.append((labels["tags"], ", ".join(tags[:max_tags])))
+        # A runtime describes one video; packs have none.
+        if meta.video_duration and len(meta.filelist or []) <= 1:
+            rows.append((labels["duration"], f"{int(meta.video_duration)} {labels['minutes']}"))
+        overview = _clean_description_text(re.sub(r"<[^>]+>", "", str(meta.overview or ""))).strip()
+        if not rows and not overview:
+            return ""
+        parts: list[str] = []
+        if rows:
+            parts.append("\n".join(f"[b]{label}:[/b] {value}" for label, value in rows))
+        if overview:
+            parts.append(f"[b]{labels['synopsis']}[/b]\n{overview.replace('[', '(').replace(']', ')')}")
+        return "[center]" + "\n\n".join(parts) + "[/center]"
+
     def _build_book_desc_section(self, meta: Meta, table: bool = True, underline: bool = False, bullet: str = "") -> str:
         """Build the BBCode table or list for BOOK-category uploads."""
         if self.tracker in ("TORRENTLEECH", "IMMORTALSEED", "IPTORRENTS", "SPEEDAPP"):
@@ -1005,7 +1075,7 @@ class DescriptionBuilder:
         str_year = labels["year"]
 
         if overview:
-            overview = _book_overview_to_bbcode(overview)
+            overview = book_overview_to_bbcode(overview)
 
         audible_url = ""
         if asin:
@@ -1089,12 +1159,12 @@ class DescriptionBuilder:
                 final_book_parts.append(f"{header}{str_overview}{header_end}\n{overview}")
 
             return "\n\n".join(part for part in final_book_parts if part.strip())
-        book_parts = []
+        book_parts: list[str] = []
         prefix = f"{bullet} " if bullet else ""
         for label, val in fields:
             book_parts.append(f"{prefix}[b]{label}:[/b] {val}")
 
-        final_book_parts = []
+        final_book_parts: list[str] = []
         if underline:
             header = "[b][u]"
             header_end = "[/u][/b]\n"
@@ -1315,7 +1385,7 @@ class DescriptionBuilder:
                 game_parts.append("\n".join(table_lines))
             else:
                 # Simple BBCode format without table
-                simple_lines = []
+                simple_lines: list[str] = []
                 if clean_min:
                     simple_lines.append(f"[b]{col_min_header}[/b] {clean_min}")
                 if clean_rec:
@@ -1332,7 +1402,7 @@ class DescriptionBuilder:
                 return support_labels.get(cleaned_support.casefold(), cleaned_support)
 
             if table:
-                table_rows = []
+                table_rows: list[str] = []
                 table_rows.append(f"[tr][td][b]{str_language}[/b][/td][td][b]{str_support}[/b][/td][/tr]")
 
                 for lang, support in sorted(languages.items()):
@@ -1346,7 +1416,7 @@ class DescriptionBuilder:
                 game_parts.append(spoiler_str)
             else:
                 # Simple BBCode format without table
-                simple_lang_lines = []
+                simple_lang_lines: list[str] = []
                 for lang, support in sorted(languages.items()):
                     support_str = ", ".join(localized_support(value) for value in support)
                     simple_lang_lines.append(f"[b]{lang}[/b]: {support_str}")
@@ -1366,17 +1436,18 @@ class DescriptionBuilder:
                 return None
             return number if number > 0 else None
 
-        ordered = []
+        ordered: list[tuple[int, int | None, str, int, str, Any]] = []
         for index, track in enumerate(tracks):
             if not isinstance(track, dict):
                 continue
-            relative_path = str(track.get("relative_path") or "")
-            title = str(track.get("title") or "").strip() or Path(relative_path.replace("\\", "/")).stem
+            track_dict = cast(dict[str, Any], track)
+            relative_path = str(track_dict.get("relative_path") or "")
+            title = str(track_dict.get("title") or "").strip() or Path(relative_path.replace("\\", "/")).stem
             if not title:
                 continue
-            disc = positive_number(track.get("disc_number")) or 1
-            number = positive_number(track.get("track_number"))
-            ordered.append((disc, number, relative_path.casefold(), index, title, track.get("duration")))
+            disc = positive_number(track_dict.get("disc_number")) or 1
+            number = positive_number(track_dict.get("track_number"))
+            ordered.append((disc, number, relative_path.casefold(), index, title, track_dict.get("duration")))
 
         if not ordered:
             return ""
@@ -1417,12 +1488,13 @@ class DescriptionBuilder:
     def _build_music_rip_logs(release: dict[str, Any], labels: dict[str, Any]) -> str:
         """Render each CD rip log (EAC, XLD, ...) inside its own spoiler and code block."""
         auxiliary = release.get("auxiliary")
-        logs = auxiliary.get("logs") if isinstance(auxiliary, dict) else None
+        aux_dict = cast(dict[str, Any], auxiliary) if isinstance(auxiliary, dict) else None
+        logs: object = aux_dict.get("logs") if aux_dict is not None else None
         root_value = str(release.get("root") or "")
         if not isinstance(logs, list) or not root_value:
             return ""
         root = Path(root_value).resolve()
-        blocks = []
+        blocks: list[str] = []
         for relative in cast(list[Any], logs):
             log_path = (root / str(relative)).resolve()
             try:
@@ -1461,15 +1533,10 @@ class DescriptionBuilder:
             table = False
 
         release = meta.music_release
-        fields_data = release.get("fields", {})
-        tracks = release.get("tracks", [])
-        external_ids = release.get("external_ids", {})
-        if not isinstance(fields_data, dict):
-            fields_data = {}
-        if not isinstance(tracks, list):
-            tracks = []
-        if not isinstance(external_ids, dict):
-            external_ids = {}
+        fields_data: dict[str, Any] = release.get("fields", {}) if isinstance(release.get("fields"), dict) else {}
+        raw_tracks: object = release.get("tracks", [])
+        tracks: list[dict[str, Any]] = [cast(dict[str, Any], t) for t in cast(list[object], raw_tracks) if isinstance(t, dict)] if isinstance(raw_tracks, list) else []
+        external_ids: dict[str, Any] = release.get("external_ids", {}) if isinstance(release.get("external_ids"), dict) else {}
         if not fields_data and not tracks and not external_ids:
             return ""
 
@@ -1479,23 +1546,25 @@ class DescriptionBuilder:
 
         def value(name: str, fallback: Any = "") -> Any:
             """Return a populated normalized release field or its fallback."""
-            item = fields_data.get(name, {})
-            if isinstance(item, dict) and item.get("value") not in (None, "", [], {}):
-                return item["value"]
+            item: object = fields_data.get(name, {})
+            if isinstance(item, dict):
+                item_dict = cast(dict[str, Any], item)
+                val: object = item_dict.get("value")
+                if val not in (None, "", [], {}):
+                    return val
             return fallback
 
         def display(item: Any) -> str:
             """Format a release field for human-readable BBCode output."""
             if isinstance(item, list):
-                return ", ".join(str(part) for part in item if str(part).strip())
+                parts_list = cast(list[object], item)
+                return ", ".join(str(part) for part in parts_list if str(part).strip())
             return str(item).strip() if item not in (None, "") else ""
 
         def technical_values(name: str, formatter: Any = str) -> str:
             """Format unique valid technical values from the release tracks."""
             formatted_values: dict[Any, str] = {}
             for track in tracks:
-                if not isinstance(track, dict):
-                    continue
                 item = track.get(name)
                 if item in (None, ""):
                     continue
@@ -1512,8 +1581,6 @@ class DescriptionBuilder:
             """Return the release's average bitrate, weighted by track duration when every track has one."""
             samples: list[tuple[float, float]] = []
             for track in tracks:
-                if not isinstance(track, dict):
-                    continue
                 try:
                     bitrate = float(track.get("bitrate") or 0)
                 except TypeError, ValueError, OverflowError:
@@ -1533,7 +1600,7 @@ class DescriptionBuilder:
                 average = sum(bitrate for bitrate, _ in samples) / len(samples)
             return f"{round(average / 1000)} kbps"
 
-        text = {
+        text: dict[str, Any] = {
             "details": "Music Details" if not use_pt_br else "Detalhes da Música",
             "artist": "Artist" if not use_pt_br else "Artista",
             "album": "Album" if not use_pt_br else "Álbum",
@@ -1558,7 +1625,7 @@ class DescriptionBuilder:
             "external_ids": "External IDs" if not use_pt_br else "IDs Externos",
         }
         text.update(get_labels(MUSIC_LABELS, self.language))
-        external_id_labels = text["external_id_labels"]
+        external_id_labels = cast(dict[str, str], text["external_id_labels"])
 
         def musicbrainz_link(kind: str, identifier: Any) -> str:
             """Return a safe MusicBrainz BBCode link for a canonical UUID."""
@@ -1677,6 +1744,7 @@ class DescriptionBuilder:
         custom_header: bool = True,
         custom_signature: bool = True,
         description: bool = True,
+        disc_bdinfo: bool = True,  # BDInfo spoilers of later discs in a multi-disc pack
         game: bool = True,
         languages: bool = True,
         logo: bool = True,
@@ -1686,13 +1754,17 @@ class DescriptionBuilder:
         screenshots: bool = True,
         tonemapped_header: bool = True,
         tv_info: bool = True,
-        ua_signature: bool = True,  # ci: ua_signature v4.8
+        ua_signature: bool = True,  # ci: ua_signature v5.2
         user_description: bool = True,
         music: bool = True,
+        xxx: bool = True,
         dynamic_hdr_plot: bool = True,
-        approved_image_hosts: list[str] | None = None,
-        signature: str = "",  # ci: ua_signature v4.8
+        approved_image_hosts: Sequence[str] | None = None,
+        image_host_mapping: Mapping[str, str] | None = None,
+        signature: str = "",  # ci: ua_signature v5.2
         desc_header: str = "",
+        *,
+        main_screenshots: bool = True,
     ) -> str:
         apply_saved_draft(meta)
         image_list = get_tracker_image_collection(meta, self.tracker, "screenshots")
@@ -1700,11 +1772,11 @@ class DescriptionBuilder:
 
         if image_list is None:
             image_list = []
-        if approved_image_hosts is None:
-            approved_image_hosts = []
+        approved_hosts = list(approved_image_hosts or [])
         # get_tracker_image_collection falls back to meta.image_list, so only a real override
         # replaces the base screenshots. It never disables per-file pack screenshots: those
-        # upload through allowed_hosts, so a tracker's host policy is honoured either way.
+        # upload through allowed_hosts, and image_host_mapping lets images another tracker
+        # already hosted be checked, so a tracker's host policy is honoured either way.
         images = image_list if image_list and has_tracker_image_collection(meta, self.tracker, "screenshots") else meta.image_list
         multi_screens = self._get_int_config("multiScreens", 2, meta)
         if meta.sorted_filelist:
@@ -1815,6 +1887,12 @@ class DescriptionBuilder:
             game_section = self._build_game_desc_section(meta)
             if game_section:
                 desc_parts.append(game_section)
+
+        # XXX details: studio, performers, tags, synopsis
+        if xxx and meta.category == "XXX":
+            xxx_section = self._build_xxx_desc_section(meta)
+            if xxx_section:
+                desc_parts.append(xxx_section)
 
         # Music details
         if music and meta.category == "MUSIC":
@@ -1937,7 +2015,13 @@ class DescriptionBuilder:
         audio_spectrogram_section = await self.get_audio_spectrogram_section(meta) if audio_spectrogram else ""
         dynamic_hdr_plot_section = await self.get_dynamic_hdr_plot_section(meta) if dynamic_hdr_plot else ""
 
-        discs_and_screenshots = await self._handle_discs_and_screenshots(meta, approved_image_hosts, images, multi_screens) if screenshots else ""
+        discs_and_screenshots = (
+            await self._handle_discs_and_screenshots(
+                meta, approved_hosts, images, multi_screens, disc_bdinfo=disc_bdinfo, image_host_mapping=image_host_mapping, main_screenshots=main_screenshots
+            )
+            if screenshots
+            else ""
+        )
         if self._get_bool_config("hide_screenshot_header_if_only_section", True, meta):
             image_sections = [
                 (menu_section, await self.menu_screenshot_header(meta) if menu_section else ""),
@@ -1975,6 +2059,8 @@ class DescriptionBuilder:
             desc_parts.append(custom_signature_section)
 
         description_str: str = "\n".join(part for part in desc_parts if part.strip())
+        if self.tracker == "PEERGARDEN" and not description_str:
+            ua_signature = False
 
         if meta.debug:
             desc_file = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/[{self.tracker}]DESCRIPTION.txt"
@@ -1983,14 +2069,28 @@ class DescriptionBuilder:
                 await description_file.write(self.tracker_specific_formats(self.tracker, "\n".join(part for part in (description_str, ((signature or (f"[right][url=https://github.com/wastaken7/Upload-Assistant][size=4]{meta.ua_signature}[/size][/url][/right]" if meta.ua_signature else "")) if ua_signature else "")) if part.strip())))  # fmt: off
 
         # fmt: off
-        return self.tracker_specific_formats(self.tracker, "\n".join(part for part in (description_str, ((signature or (f"[right][url=https://github.com/wastaken7/Upload-Assistant][size=4]{meta.ua_signature}[/size][/url][/right]" if meta.ua_signature else "")) if ua_signature else "")) if part.strip()))  # ci: ua_signature v4.8
+        return self.tracker_specific_formats(self.tracker, "\n".join(part for part in (description_str, ((signature or (f"[right][url=https://github.com/wastaken7/Upload-Assistant][size=4]{meta.ua_signature}[/size][/url][/right]" if meta.ua_signature else "")) if ua_signature else "")) if part.strip()))  # ci: ua_signature v5.2
         # fmt: on
 
-    async def _check_saved_pack_image_links(self, meta: Meta, approved_image_hosts: list[str]) -> dict[str, Any]:
+    @staticmethod
+    def _is_approved_image_url(raw_url: str, approved_image_hosts: Sequence[str], image_host_mapping: Mapping[str, str]) -> bool:
+        """Return True when the URL's host maps to one of the approved image-host names."""
+        hostname = (urllib.parse.urlparse(raw_url).hostname or "").lower()
+        if not hostname:
+            return False
+        host_name = hostname
+        for source_host, mapped_host in image_host_mapping.items():
+            source = source_host.lower()
+            if hostname == source or hostname.endswith(f".{source}"):
+                host_name = mapped_host
+                break
+        return host_name in approved_image_hosts
+
+    async def _check_saved_pack_image_links(self, meta: Meta, approved_image_hosts: list[str], image_host_mapping: Mapping[str, str] | None = None) -> dict[str, Any]:
         pack_images_file = Path(meta.base_dir) / "tmp" / meta.uuid / "pack_image_links.json"
         pack_images_data: dict[str, Any] = {}
         approved_hosts = set(approved_image_hosts or [])
-        if await self.common.path_exists(pack_images_file):
+        if await self.common.path_exists(str(pack_images_file)):
             try:
                 async with aiofiles.open(pack_images_file, encoding="utf-8") as f:
                     pack_images_data = json.loads(await f.read())
@@ -2010,6 +2110,9 @@ class DescriptionBuilder:
                                 host_approved = False
                                 if not approved_hosts:
                                     host_approved = True  # If no approved hosts specified, allow all
+                                elif image_host_mapping is not None:
+                                    # Saved URLs carry domains, approved hosts are names: map them first.
+                                    host_approved = self._is_approved_image_url(raw_url or "", approved_image_hosts, image_host_mapping)
                                 else:
                                     for approved_host in approved_hosts:
                                         if hostname == approved_host or hostname.endswith(f".{approved_host}"):
@@ -2051,6 +2154,30 @@ class DescriptionBuilder:
                 logger.warning(f"[yellow]Warning: Could not load pack image data: {e!s}[/yellow]")
         return pack_images_data
 
+    @staticmethod
+    def disc_mediainfo_blocks(disc: dict[str, Any]) -> list[str]:
+        """The spoiler blocks that carry a later disc's BDInfo summary or DVD MediaInfo."""
+        if disc["type"] == "BDMV":
+            return [f"[spoiler={disc.get('name', 'BDINFO')}][code]{disc['summary']}[/code][/spoiler]"]
+        if disc["type"] == "DVD":
+            return [
+                f"[spoiler={Path(disc['vob']).name}][code]{disc['vob_mi']}[/code][/spoiler]",
+                f"[spoiler={Path(disc['ifo']).name}][code]{disc['ifo_mi']}[/code][/spoiler]",
+            ]
+        return []
+
+    def _append_disc_mediainfo(self, desc_parts: list[str], disc: dict[str, Any], bdinfo: bool = True) -> None:
+        if disc["type"] == "BDMV" and not bdinfo:
+            # The tracker carries this disc's BDInfo in its own field; the name still labels the screenshots.
+            desc_parts.append(f"{disc.get('name', 'BDINFO')}\n\n")
+            return
+        blocks = self.disc_mediainfo_blocks(disc)
+        if not blocks:
+            return
+        if disc["type"] == "DVD":
+            desc_parts.append(f"{disc['name']}:\n")
+        desc_parts.append(" ".join(blocks) + "\n\n")
+
     async def _handle_discs_and_screenshots(
         self,
         meta: Meta,
@@ -2058,16 +2185,69 @@ class DescriptionBuilder:
         images: list[dict[str, str]],
         multi_screens: int,
         include_header: bool = True,
+        disc_bdinfo: bool = True,
+        image_host_mapping: Mapping[str, str] | None = None,
+        *,
+        main_screenshots: bool = True,
     ) -> str:
-        if not images:
+        # Trackers upload concurrently, but each pack file's images are created
+        # once: later trackers wait here and reuse them when their hosts are approved.
+        async with release_image_lock(meta):
+            if not approved_image_hosts or image_host_mapping is None:
+                return await self._render_discs_and_screenshots(
+                    meta, approved_image_hosts, images, multi_screens, include_header, disc_bdinfo, image_host_mapping, main_screenshots=main_screenshots
+                )
+            # A tracker with host rules may replace the shared per-file images (saved links or new
+            # uploads on its own host): put back what other trackers had, whatever happens.
+            shared_images = {key: list(value) if isinstance(value, list) else value for key, value in vars(meta).items() if key.startswith("new_images_")}
+            try:
+                return await self._render_discs_and_screenshots(
+                    meta, approved_image_hosts, images, multi_screens, include_header, disc_bdinfo, image_host_mapping, main_screenshots=main_screenshots
+                )
+            finally:
+                for key in [key for key in vars(meta) if key.startswith("new_images_")]:
+                    if key not in shared_images:
+                        meta[key] = []
+                for key, value in shared_images.items():
+                    meta[key] = value
+
+    async def _render_discs_and_screenshots(
+        self,
+        meta: Meta,
+        approved_image_hosts: list[str],
+        images: list[dict[str, str]],
+        multi_screens: int,
+        include_header: bool = True,
+        disc_bdinfo: bool = True,
+        image_host_mapping: Mapping[str, str] | None = None,
+        *,
+        main_screenshots: bool = True,
+    ) -> str:
+        if main_screenshots and not images:
             return ""
+        if not main_screenshots:
+            images = []  # The tracker gallery carries the primary captures.
+            if meta.category == "GAME" or (not meta.discs and len(meta.filelist) < 2 and not (meta.comparison and meta.comparison_groups)):
+                return ""
         try:
-            screenheader = await self.screenshot_header(meta) if include_header else ""
+            screenheader = (await self.screenshot_header(meta) if include_header else "") if main_screenshots else None
         except Exception:
             screenheader = None
 
         # Check for saved pack_image_links.json file
-        pack_images_data = await self._check_saved_pack_image_links(meta, approved_image_hosts)
+        pack_images_data = await self._check_saved_pack_image_links(meta, approved_image_hosts, image_host_mapping)
+
+        def is_approved(image: Mapping[str, Any]) -> bool:
+            if not approved_image_hosts or image_host_mapping is None:
+                return True
+            return self._is_approved_image_url(str(image.get("raw_url", "")), approved_image_hosts, image_host_mapping)
+
+        def drop_unapproved(images_key: str) -> None:
+            # Another tracker in this run may have hosted these images on a host this tracker rejects.
+            existing = meta.get(images_key)
+            if existing and not all(is_approved(img) for img in existing):
+                logger.debug(f"[yellow]{self.tracker}: {images_key} images are on an unapproved host; hosting them again.[/yellow]")
+                meta[images_key] = []
 
         char_limit = self._get_int_config("charLimit", 14000)
         file_limit = self._get_int_config("fileLimit", 5)
@@ -2097,16 +2277,17 @@ class DescriptionBuilder:
                 desc_parts.append("[center]")
                 desc_parts.append(f"[spoiler={Path(each['vob']).name}][code]{each['vob_mi']}[/code][/spoiler]\n\n")
                 desc_parts.append("[/center]")
-            if screenheader is not None:
-                desc_parts.append(screenheader + "\n")
-            desc_parts.append("[center]")
-            for img_index in range(len(images[: meta.screens])):
-                web_url = images[img_index]["web_url"]
-                raw_url = images[img_index]["raw_url"]
-                img_url = images[img_index].get("img_url", raw_url)
-                desc_parts.append(self.format_screenshot(web_url, raw_url, img_url, meta=meta))
-                self._append_screenshot_row_separator(desc_parts, img_index, screens_per_row)
-            desc_parts.append("[/center]")
+            if images:
+                if screenheader is not None:
+                    desc_parts.append(screenheader + "\n")
+                desc_parts.append("[center]")
+                for img_index, image in enumerate(images[: meta.screens]):
+                    web_url = image["web_url"]
+                    raw_url = image["raw_url"]
+                    img_url = image.get("img_url", raw_url)
+                    desc_parts.append(self.format_screenshot(web_url, raw_url, img_url, meta=meta))
+                    self._append_screenshot_row_separator(desc_parts, img_index, screens_per_row)
+                desc_parts.append("[/center]")
             if each["type"] == "BDMV":
                 bdinfo_keys = [key for key in each if key.startswith("bdinfo")]
                 if len(bdinfo_keys) > 1:
@@ -2138,6 +2319,7 @@ class DescriptionBuilder:
                                         }
                                     )
 
+                        drop_unapproved(new_images_key)
                         if meta.get(new_images_key):
                             desc_parts.append("[center]\n\n")
                             # Use the summary corresponding to the current bdinfo
@@ -2167,11 +2349,13 @@ class DescriptionBuilder:
                                     multi_screens,
                                     1,
                                     0,
-                                    multi_screens,
+                                    self._reviewed_group_count(meta, f"PLAYLIST_{i}", multi_screens),
                                     new_screens,
                                     {new_images_key: meta[new_images_key]},
                                     allowed_hosts=approved_image_hosts,
                                 )
+                                # upload_screens can return images already hosted elsewhere when no approved host works.
+                                uploaded_images = [img for img in uploaded_images if is_approved(img)]
                                 if uploaded_images and not meta.skip_imghost_upload:
                                     await self.common.save_image_links(meta, new_images_key, uploaded_images)
                                 for img in uploaded_images:
@@ -2192,9 +2376,7 @@ class DescriptionBuilder:
                                     self._append_screenshot_row_separator(desc_parts, img_index, screens_per_row)
                                 desc_parts.append("[/center]\n\n")
 
-                            meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                            async with aiofiles.open(meta_filename, "w") as f:
-                                await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                            await write_meta_file(meta)
 
         # Handle multiple discs case
         elif len(discs) > 1:
@@ -2257,15 +2439,11 @@ class DescriptionBuilder:
                                             "web_url": img.get("web_url", ""),
                                         }
                                     )
+                        drop_unapproved(new_images_key)
                         if meta.get(new_images_key):
                             logger.debug(f"[yellow]Found needed image URLs for {new_images_key}")
                             desc_parts.append("[center]")
-                            if each["type"] == "BDMV":
-                                desc_parts.append(f"[spoiler={each.get('name', 'BDINFO')}][code]{each['summary']}[/code][/spoiler]\n\n")
-                            elif each["type"] == "DVD":
-                                desc_parts.append(f"{each['name']}:\n")
-                                desc_parts.append(f"[spoiler={Path(each['vob']).name}][code]{each['vob_mi']}[/code][/spoiler] ")
-                                desc_parts.append(f"[spoiler={Path(each['ifo']).name}][code]{each['ifo_mi']}[/code][/spoiler]\n\n")
+                            self._append_disc_mediainfo(desc_parts, each, disc_bdinfo)
                             desc_parts.append("[/center]\n\n")
                             # Use existing URLs from meta to write to descfile
                             desc_parts.append("[center]")
@@ -2281,12 +2459,7 @@ class DescriptionBuilder:
                             meta.retry_count += 1
                             meta[new_images_key] = []
                             desc_parts.append("[center]")
-                            if each["type"] == "BDMV":
-                                desc_parts.append(f"[spoiler={each.get('name', 'BDINFO')}][code]{each['summary']}[/code][/spoiler]\n\n")
-                            elif each["type"] == "DVD":
-                                desc_parts.append(f"{each['name']}:\n")
-                                desc_parts.append(f"[spoiler={Path(each['vob']).name}][code]{each['vob_mi']}[/code][/spoiler] ")
-                                desc_parts.append(f"[spoiler={Path(each['ifo']).name}][code]{each['ifo_mi']}[/code][/spoiler]\n\n")
+                            self._append_disc_mediainfo(desc_parts, each, disc_bdinfo)
                             desc_parts.append("[/center]\n\n")
                             # Check if new screenshots already exist before running prep.screenshots
                             new_screens = [f.name for f in manifest_files(meta.base_dir, meta.uuid, f"FILE_{i}")]
@@ -2299,11 +2472,13 @@ class DescriptionBuilder:
                                     multi_screens,
                                     1,
                                     0,
-                                    multi_screens,
+                                    self._reviewed_group_count(meta, f"FILE_{i}", multi_screens),
                                     new_screens,
                                     {new_images_key: meta[new_images_key]},
                                     allowed_hosts=approved_image_hosts,
                                 )
+                                # upload_screens can return images already hosted elsewhere when no approved host works.
+                                uploaded_images = [img for img in uploaded_images if is_approved(img)]
                                 if uploaded_images and not meta.skip_imghost_upload:
                                     await self.common.save_image_links(meta, new_images_key, uploaded_images)
                                 # Append each uploaded image's data to `meta[new_images_key]`
@@ -2327,9 +2502,7 @@ class DescriptionBuilder:
                                 desc_parts.append("[/center]\n\n")
 
                             # Save the updated meta to `meta.json` after upload
-                            meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                            async with aiofiles.open(meta_filename, "w") as f:
-                                await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                            await write_meta_file(meta)
                         logger.info("")
 
         # Handle single file case
@@ -2364,22 +2537,26 @@ class DescriptionBuilder:
 
                 desc_parts.append("[/comparison][/center]\n\n")
 
-            if screenheader is not None:
-                desc_parts.append(screenheader + "\n")
-            desc_parts.append("[center]")
-            for img_index in range(len(images[: meta.screens])):
-                web_url = images[img_index]["web_url"]
-                raw_url = images[img_index]["raw_url"]
-                img_url = images[img_index].get("img_url", raw_url)
-                desc_parts.append(self.format_screenshot(web_url, raw_url, img_url, meta=meta))
-                self._append_screenshot_row_separator(desc_parts, img_index, screens_per_row)
-            desc_parts.append("[/center]")
+            if images:
+                if screenheader is not None:
+                    desc_parts.append(screenheader + "\n")
+                desc_parts.append("[center]")
+                for img_index, image in enumerate(images[: meta.screens]):
+                    web_url = image["web_url"]
+                    raw_url = image["raw_url"]
+                    img_url = image.get("img_url", raw_url)
+                    desc_parts.append(self.format_screenshot(web_url, raw_url, img_url, meta=meta))
+                    self._append_screenshot_row_separator(desc_parts, img_index, screens_per_row)
+                desc_parts.append("[/center]")
 
         # Handle multiple files case
         # Initialize character counter
         char_count = 0
         max_char_limit = char_limit  # Character limit
         other_files_spoiler_open = False  # Track if "Other files" spoiler has been opened
+        # pack_mediainfo keeps each file's name and MediaInfo when multiScreens is 0, so only
+        # the first file gets screenshots. --sorted-filelist packs are not ordered episodes.
+        list_pack_files = multi_screens != 0 or (not meta.sorted_filelist and self._get_bool_config("pack_mediainfo", False, meta))
         total_files_to_process = min(len(filelist), process_limit)
         processed_count = 0
         if multi_screens != 0 and total_files_to_process > 1:
@@ -2387,91 +2564,101 @@ class DescriptionBuilder:
             logger.info(f"[cyan]{total_files_to_process} files (processLimit)[/cyan]")
 
         # First Pass: Create and Upload Images for Each File
-        for i, file in enumerate(filelist):
-            if i >= process_limit:
-                # console.print("[yellow]Skipping processing more files as they exceed the process limit.")
-                continue
-            if multi_screens != 0:
+        pack_files = list(enumerate(filelist[:process_limit])) if multi_screens != 0 else []
+        for i, _file in pack_files:
+            new_images_key = f"new_images_file_{i}"
+            # Check for saved images first
+            if i > 0 and pack_images_data and "keys" in pack_images_data and new_images_key in pack_images_data["keys"]:
+                saved_images = pack_images_data["keys"][new_images_key]["images"]
+                if saved_images:
+                    logger.debug(f"[yellow]Using saved images from pack_image_links.json for {new_images_key}")
+
+                    meta[new_images_key] = []
+                    for img in saved_images:
+                        meta[new_images_key].append(
+                            {
+                                "img_url": img.get("img_url", ""),
+                                "raw_url": img.get("raw_url", ""),
+                                "web_url": img.get("web_url", ""),
+                            }
+                        )
+            if i > 0:
+                drop_unapproved(new_images_key)
+
+        # Files whose images still have to be generated and hosted, in order.
+        pending_files = [(i, file) for i, file in pack_files if i > 0 and not meta.get(f"new_images_file_{i}")]
+
+        async def capture_file_screens(index: int, file_path: str) -> list[str]:
+            group = f"FILE_{index}"
+            if not manifest_files(meta.base_dir, meta.uuid, group):
+                if meta.debug:
+                    logger.info(f"[yellow]No existing screenshots for new_images_file_{index}; generating new ones.")
+                try:
+                    await self.takescreens_manager.screenshots(
+                        file_path,
+                        group,
+                        meta.uuid,
+                        meta.base_dir,
+                        meta,
+                        multi_screens,
+                        True,
+                        cleanup_after_capture=False,
+                        capture_group=group,
+                    )
+                except Exception as e:
+                    logger.info(f"Error during generic screenshot capture: {e}", extra={"markup": False})
+            return [f.name for f in manifest_files(meta.base_dir, meta.uuid, group)]
+
+        # Capture is CPU/disk bound and hosting is network bound, so the next
+        # file is captured while the current file's images are being hosted.
+        next_capture: asyncio.Task[list[str]] | None = asyncio.create_task(capture_file_screens(*pending_files[0])) if pending_files else None
+        try:
+            for i, file in pack_files:
                 if total_files_to_process > 1:
                     processed_count += 1
                     filename = Path(file).name
                     logger.info(f"\rProcessing file {processed_count}/{total_files_to_process}: {filename[:40]}{'...' if len(filename) > 40 else ''}", extra={"markup": False})
-                if i > 0:
-                    new_images_key = f"new_images_file_{i}"
-                    # Check for saved images first
-                    if pack_images_data and "keys" in pack_images_data and new_images_key in pack_images_data["keys"]:
-                        saved_images = pack_images_data["keys"][new_images_key]["images"]
-                        if saved_images:
-                            logger.debug(f"[yellow]Using saved images from pack_image_links.json for {new_images_key}")
+                if not pending_files or pending_files[0][0] != i or next_capture is None:
+                    continue
 
-                            meta[new_images_key] = []
-                            for img in saved_images:
-                                meta[new_images_key].append(
-                                    {
-                                        "img_url": img.get("img_url", ""),
-                                        "raw_url": img.get("raw_url", ""),
-                                        "web_url": img.get("web_url", ""),
-                                    }
-                                )
-                    if new_images_key not in meta or not meta[new_images_key]:
-                        meta[new_images_key] = []
-                        # Proceed with image generation if not already present
-                        new_screens = [f.name for f in manifest_files(meta.base_dir, meta.uuid, f"FILE_{i}")]
+                pending_files.pop(0)
+                new_images_key = f"new_images_file_{i}"
+                meta[new_images_key] = []
+                new_screens = await next_capture
+                next_capture = asyncio.create_task(capture_file_screens(*pending_files[0])) if pending_files else None
 
-                        # If no screenshots exist, create them
-                        if not new_screens:
-                            if meta.debug:
-                                logger.info(f"[yellow]No existing screenshots for {new_images_key}; generating new ones.")
-                            try:
-                                await self.takescreens_manager.screenshots(
-                                    file,
-                                    f"FILE_{i}",
-                                    meta.uuid,
-                                    meta.base_dir,
-                                    meta,
-                                    multi_screens,
-                                    True,
-                                    cleanup_after_capture=False,
-                                    capture_group=f"FILE_{i}",
-                                )
-                                await asyncio.sleep(0.1)
-                            except Exception as e:
-                                logger.info(f"Error during generic screenshot capture: {e}", extra={"markup": False})
-
-                        new_screens = [f.name for f in manifest_files(meta.base_dir, meta.uuid, f"FILE_{i}")]
-
-                        # Upload generated screenshots
-                        if new_screens and not meta.skip_imghost_upload:
-                            uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
-                                meta,
-                                multi_screens,
-                                1,
-                                0,
-                                multi_screens,
-                                new_screens,
-                                {new_images_key: meta[new_images_key]},
-                                allowed_hosts=approved_image_hosts,
-                            )
-                            if uploaded_images and not meta.skip_imghost_upload:
-                                await self.common.save_image_links(meta, new_images_key, uploaded_images)
-                            for img in uploaded_images:
-                                meta[new_images_key].append(
-                                    {
-                                        "img_url": img["img_url"],
-                                        "raw_url": img["raw_url"],
-                                        "web_url": img["web_url"],
-                                    }
-                                )
-
-                            await asyncio.sleep(0.1)
-
-                await asyncio.sleep(0.05)
+                # Upload generated screenshots
+                if new_screens and not meta.skip_imghost_upload:
+                    uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
+                        meta,
+                        multi_screens,
+                        1,
+                        0,
+                        multi_screens,
+                        new_screens,
+                        {new_images_key: meta[new_images_key]},
+                        allowed_hosts=approved_image_hosts,
+                    )
+                    # upload_screens can return images already hosted elsewhere when no approved host works.
+                    uploaded_images = [img for img in uploaded_images if is_approved(img)]
+                    if uploaded_images and not meta.skip_imghost_upload:
+                        await self.common.save_image_links(meta, new_images_key, uploaded_images)
+                    for img in uploaded_images:
+                        meta[new_images_key].append(
+                            {
+                                "img_url": img["img_url"],
+                                "raw_url": img["raw_url"],
+                                "web_url": img["web_url"],
+                            }
+                        )
+        finally:
+            # Let an unfinished capture end on its own: cancelling one mid-way
+            # makes the screenshot capture exit the whole process.
+            if next_capture is not None and not next_capture.done():
+                await asyncio.gather(next_capture, return_exceptions=True)
 
         # Save updated meta
-        meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-        async with aiofiles.open(meta_filename, "w") as f:
-            await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
-        await asyncio.sleep(0.1)
+        await write_meta_file(meta)
 
         # Second Pass: Process MediaInfo and Write Descriptions
         if len(filelist) > 1:
@@ -2482,15 +2669,15 @@ class DescriptionBuilder:
                 filename = Path(file.strip()).stem.replace("[", "").replace("]", "")
 
                 # If we are beyond the file limit, add all further files in a spoiler
-                if multi_screens != 0 and i >= file_limit and not other_files_spoiler_open:
+                if list_pack_files and i >= file_limit and not other_files_spoiler_open:
                     desc_parts.append("[center][spoiler=Other files]\n")
                     char_count += len("[center][spoiler=Other files]\n")
                     other_files_spoiler_open = True
 
                 # Write filename in BBCode format with MediaInfo in spoiler if not the first file
-                if multi_screens != 0:
+                if list_pack_files:
                     if i > 0 and char_count < max_char_limit:
-                        mi_dump = MediaInfo.parse(file, output="STRING", full=False, mediainfo_options={"inform_version": "1"})
+                        mi_dump = await _pack_file_mediainfo(file)
                         parsed_mediainfo = self.parser.parse_mediainfo(mi_dump)
                         formatted_bbcode = self.parser.format_bbcode(parsed_mediainfo)
                         desc_parts.append(f"[center][spoiler={filename}]{formatted_bbcode}[/spoiler][/center]\n")
@@ -2577,10 +2764,10 @@ class DescriptionBuilder:
                     for img_index, image in enumerate(menu_images):
                         web_url = image.get("web_url")
                         raw_url = image.get("raw_url")
-                        img_url = image.get("img_url", raw_url)
+                        img_url = str(image.get("img_url") or raw_url)
                         if not web_url or not raw_url:
                             continue
-                        menu_parts.append(self.format_screenshot(web_url, raw_url, img_url, meta=meta))
+                        menu_parts.append(self.format_screenshot(str(web_url), str(raw_url), img_url, meta=meta))
                         self._append_screenshot_row_separator(menu_parts, img_index, screens_per_row)
                     menu_parts.append("[/center]\n\n")
                     menu_image_section = "".join(menu_parts)
@@ -2599,6 +2786,9 @@ class DescriptionBuilder:
 
         if get_tracker_framework(self.tracker) == "NEXUSPHP":
             return f"[img]{raw_url}[/img]"
+        if get_tracker_framework(self.tracker) == "LUMINANCE":
+            # Contact sheets must show as direct images, not as links to a gallery page.
+            return f"[img]{raw_url}[/img]\n"
         if self.tracker == "HDTORRENTS":
             return f"<a href='{raw_url}'><img src='{img_url}' height=137></a> "
         if self.tracker == "TORRENTLEECH":
@@ -2617,10 +2807,9 @@ class DescriptionBuilder:
         bbcode = BBCODE()
         from src.trackersetup import get_tracker_framework
 
+        comparisons: list[str] = []
         if get_tracker_framework(tracker) == "UNIT3D":
             # Protect comparison payloads from all formatting, including newline cleanup.
-            comparisons: list[str] = []
-
             def preserve_comparison(match: re.Match[str]) -> str:
                 comparisons.append(match.group(0))
                 return f"\x00COMPARISON{len(comparisons) - 1}\x00"
@@ -2648,17 +2837,30 @@ class DescriptionBuilder:
             description = bbcode.convert_named_colors(description)
             description = bbcode.convert_headings_to_sizes(description)
 
+        if tracker in {"BJSHARE", "BRASILTRACKER"}:
+            description = bbcode.convert_comparison_to_centered(description, 1000)
+            description = bbcode.convert_for_gazelle_parser(description)
+
         if tracker == "BRASILTRACKER":
-            description = bbcode.remove_img_resize(description)
-            description = bbcode.remove_list(description)
+            description = re.sub(r"\[(/?)(?:collapse|expand)(=[^\]]*)?\]", r"[\1spoiler\2]", description, flags=re.IGNORECASE)
+            # Only video ids embed correctly; a full URL is autolinked inside the player markup.
+            description = bbcode.convert_videos_to_youtube_ids(description)
+            description = re.sub(r"\[align=(center|right|left)\](.*?)\[/align\]", r"[\1]\2[/\1]", description, flags=re.IGNORECASE | re.DOTALL)
 
         if tracker == "BJSHARE":
+            # [spoiler] only blacks out text and drops its title; [hide] is the collapsible block.
             description = bbcode.convert_named_spoiler_to_named_hide(description)
             description = bbcode.convert_spoiler_to_hide(description)
-            description = bbcode.remove_img_resize(description)
+            description = re.sub(r"\[(/?)(?:collapse|expand)(=[^\]]*)?\]", r"[\1hide\2]", description, flags=re.IGNORECASE)
+            # Embeds need the full URL; a bare id is shown as text.
+            description = re.sub(r"\[youtube\]\s*([\w-]{11})\s*\[/youtube\]", r"[youtube]https://www.youtube.com/watch?v=\1[/youtube]", description, flags=re.IGNORECASE)
+            description = re.sub(
+                r"\[video\]\s*(?!https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/)([^\[]+?)\s*\[/video\]", r"[url]\1[/url]", description, flags=re.IGNORECASE
+            )
+            # Only [center] and [align=center|right] are supported; left is the default alignment.
             description = bbcode.convert_to_align(description)
-            description = bbcode.remove_list(description)
-            description = description.replace("[code]", "[pre]").replace("[/code]", "[/pre]")
+            description = re.sub(r"\[align=left\](.*?)\[/align\]", r"\1", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[(/?)mediainfo\]", r"[\1pre]", description, flags=re.IGNORECASE)
 
         if tracker == "ANTHELION":
             description = bbcode.convert_to_align(description)
@@ -2670,25 +2872,25 @@ class DescriptionBuilder:
             description = description.replace("[code]", "[pre]").replace("[/code]", "[/pre]")
 
         if tracker == "DIGITALCORE":
+            # Supported tags were checked with docs/bbcode-benchmark.txt; lists, [hr], [mediainfo] and titled spoilers render.
+            description = bbcode.convert_comparison_to_centered(description, 1000)
             description = bbcode.remove_img_resize(description)
-            description = description.replace("[user]", "").replace("[/user]", "")
-            description = description.replace("[align=left]", "").replace("[/align]", "")
-            description = description.replace("[right]", "").replace("[/right]", "")
-            description = description.replace("[align=right]", "").replace("[/align]", "")
-            description = bbcode.remove_sup(description)
-            description = bbcode.remove_sub(description)
-            description = description.replace("[alert]", "").replace("[/alert]", "")
-            description = description.replace("[note]", "").replace("[/note]", "")
-            description = description.replace("[hr]", "").replace("[/hr]", "")
-            description = description.replace("[h1]", "[u][b]").replace("[/h1]", "[/b][/u]")
-            description = description.replace("[h2]", "[u][b]").replace("[/h2]", "[/b][/u]")
-            description = description.replace("[h3]", "[u][b]").replace("[/h3]", "[/b][/u]")
-            description = description.replace("[ul]", "").replace("[/ul]", "")
-            description = description.replace("[ol]", "").replace("[/ol]", "")
-            description = description.replace("[*] ", "• ").replace("[*]", "• ")
-            description = bbcode.convert_named_spoiler_to_normal_spoiler(description)
-            description = bbcode.remove_list(description)
+            description = re.sub(r"\[(/?)(?:hide|collapse|expand)(=[^\]]*)?\]", r"[\1spoiler\2]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)strike\]", r"[\1s]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[h[1-6]\]", "[u][b]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/h[1-6]\]", "[/b][/u]", description, flags=re.IGNORECASE)
+            # A quoted URL is shown as plain text without the link.
+            description = re.sub(r'\[url="([^"\]]+)"\]', r"[url=\1]", description, flags=re.IGNORECASE)
+            # Only [center] is supported; other alignments fall back to the default left alignment.
+            description = re.sub(r"\[align=center\](.*?)\[/align\]", r"[center]\1[/center]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[/?(?:align(?:=[^\]]*)?|right|left|indent|user|alert|note|sup|sub)\]", "", description, flags=re.IGNORECASE)
+            # Only [video] embeds, and it needs the full URL.
+            description = re.sub(r"\[youtube\]\s*([\w-]{11})\s*\[/youtube\]", r"[video]https://www.youtube.com/watch?v=\1[/video]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[youtube\]\s*(https?://[^\[]+?)\s*\[/youtube\]", r"[video]\1[/video]", description, flags=re.IGNORECASE)
             description = description.strip()
+
+        if tracker == "FILEIPLAY":
+            description = bbcode.remove_img_resize(description)
 
         if tracker == "FUNFILE":
             description = description.replace("[user]", "").replace("[/user]", "")
@@ -2730,36 +2932,54 @@ class DescriptionBuilder:
             description = re.sub(r"\[img=(?P<width>\d+)\](?P<src>[^\[]+)\[/img\]", r'<img src="\g<src>" width="\g<width>">', description, flags=re.IGNORECASE)
 
         if tracker == "GREATPOSTERWALL":
-            description = bbcode.remove_sup(description)
-            description = bbcode.remove_sub(description)
-            description = bbcode.convert_to_align(description)
-            description = bbcode.remove_list(description)
-            description = description.replace("[code]", "[pre]").replace("[/code]", "[/pre]")
             description = re.sub(r"\[url=[^\]]+\]\[img(?:=[^\]]+)?\]([^\[]+)\[/img\]\[/url\]", r"[img]\1[/img]", description, flags=re.IGNORECASE)
+            # [comparison], [mediainfo], [hr] and titled spoilers render natively.
+            description = bbcode.convert_for_gazelle_parser(description, supports_hr=True)
+            description = re.sub(r"\[(/?)(?:collapse|expand)(=[^\]]*)?\]", r"[\1spoiler\2]", description, flags=re.IGNORECASE)
+            # Nothing embeds video, so link it instead.
+            description = re.sub(
+                r"\[(?:youtube|video)\]\s*([\w-]{11})\s*\[/(?:youtube|video)\]", r"[url]https://www.youtube.com/watch?v=\1[/url]", description, flags=re.IGNORECASE
+            )
+            description = re.sub(r"\[(?:youtube|video)\]\s*(https?://[^\[]+?)\s*\[/(?:youtube|video)\]", r"[url]\1[/url]", description, flags=re.IGNORECASE)
+            # Only [align=center|right] is supported; left is the default alignment.
+            description = bbcode.convert_to_align(description)
+            description = re.sub(r"\[align=left\](.*?)\[/align\]", r"\1", description, flags=re.IGNORECASE | re.DOTALL)
 
         if tracker == "HDSPACE":
-            description = description.replace("[user]", "").replace("[/user]", "")
-            description = description.replace("[align=left]", "").replace("[/align]", "")
-            description = description.replace("[right]", "").replace("[/right]", "")
-            description = description.replace("[align=right]", "").replace("[/align]", "")
-            description = bbcode.remove_sub(description)
-            description = bbcode.remove_sup(description)
-            description = description.replace("[alert]", "").replace("[/alert]", "")
-            description = description.replace("[note]", "").replace("[/note]", "")
-            description = description.replace("[hr]", "").replace("[/hr]", "")
-            description = description.replace("[h1]", "[u][b]").replace("[/h1]", "[/b][/u]")
-            description = description.replace("[h2]", "[u][b]").replace("[/h2]", "[/b][/u]")
-            description = description.replace("[h3]", "[u][b]").replace("[/h3]", "[/b][/u]")
-            description = description.replace("[ul]", "").replace("[/ul]", "")
-            description = description.replace("[ol]", "").replace("[/ol]", "")
-            description = bbcode.remove_hide(description)
-            description = bbcode.remove_img_resize(description)
+            # Supported tags were checked with docs/bbcode-benchmark.txt; [list], [center], [quote] and named colors render.
             description = bbcode.convert_comparison_to_centered(description, 1000)
-            description = bbcode.remove_spoiler(description)
+            description = bbcode.remove_img_resize(description)
+            # [code] uses a proportional font, so MediaInfo-like columns need [pre].
+            description = bbcode.convert_code_to_pre(description)
+            description = re.sub(r"\[(/?)mediainfo\]", r"[\1pre]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[h[1-6]\]", "[u][b]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/h[1-6]\]", "[/b][/u]", description, flags=re.IGNORECASE)
+            # Only CSS named colors work; hex values that have no name are dropped.
             description = bbcode.convert_hex_colors_to_named(description)
+            description = re.sub(r"\[color=#[0-9a-f]{3,6}\](.*?)\[/color\]", r"\1", description, flags=re.IGNORECASE | re.DOTALL)
+            description = bbcode.clamp_size_tags(description, 7)
+            description = re.sub(r"\[align=center\](.*?)\[/align\]", r"[center]\1[/center]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[ul\]", "[list]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[ol\]", "[list=1]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/(?:ul|ol)\]", "[/list]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[li\]", "[*]", description, flags=re.IGNORECASE)
+            # Tables are not supported, so keep one row per line.
+            description = re.sub(r"(?:\[/t[dh]\]\s*)?\[/tr\]", "\n", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/t[dh]\]\s*", " | ", description, flags=re.IGNORECASE)
+            description = re.sub(
+                r"\[(?:youtube|video)\]\s*([\w-]{11})\s*\[/(?:youtube|video)\]", r"[url]https://www.youtube.com/watch?v=\1[/url]", description, flags=re.IGNORECASE
+            )
+            description = re.sub(r"\[(?:youtube|video)\]\s*(https?://[^\[]+?)\s*\[/(?:youtube|video)\]", r"[url]\1[/url]", description, flags=re.IGNORECASE)
+            description = re.sub(
+                r"\[/?(?:align(?:=[^\]]*)?|right|left|indent|user|alert|note|hr|s|strike|sup|sub|li|font(?:=[^\]]*)?|table|tr|td|th"
+                r"|spoiler(?:=[^\]]*)?|hide(?:=[^\]]*)?|collapse(?:=[^\]]*)?|expand(?:=[^\]]*)?)\]",
+                "",
+                description,
+                flags=re.IGNORECASE,
+            )
 
             # Apply custom image line breaks for HDSPACE: if "imgbox" is not in the web_url, place only one image per line.
-            def hds_image_formatter(match) -> str:
+            def hds_image_formatter(match: re.Match[str]) -> str:
                 web_url = match.group(1)
                 raw_url = match.group(2)
                 if "imgbox" not in web_url:
@@ -2790,24 +3010,60 @@ class DescriptionBuilder:
             description = bbcode.remove_spoiler(description)
 
         if tracker == "HDTORRENTS":
-            description = description.replace("[user]", "").replace("[/user]", "")
-            description = description.replace("[align=left]", "").replace("[/align]", "")
-            description = description.replace("[align=right]", "").replace("[/align]", "")
-            description = bbcode.remove_sub(description)
-            description = bbcode.remove_sup(description)
-            description = description.replace("[alert]", "").replace("[/alert]", "")
-            description = description.replace("[note]", "").replace("[/note]", "")
-            description = description.replace("[hr]", "").replace("[/hr]", "")
-            description = description.replace("[h1]", "[u][b]").replace("[/h1]", "[/b][/u]")
-            description = description.replace("[h2]", "[u][b]").replace("[/h2]", "[/b][/u]")
-            description = description.replace("[h3]", "[u][b]").replace("[/h3]", "[/b][/u]")
-            description = description.replace("[ul]", "").replace("[/ul]", "")
-            description = description.replace("[ol]", "").replace("[/ol]", "")
-            description = bbcode.convert_spoiler_to_hide(description)
-            description = bbcode.remove_img_resize(description)
+            # Supported tags were checked with docs/bbcode-benchmark.txt.
+            # The description is cut at the first character outside the Basic Multilingual Plane (e.g. emoji).
+            description = re.sub(r"[\U00010000-\U0010FFFF]", "", description)
             description = bbcode.convert_comparison_to_centered(description, 1000)
-            description = bbcode.remove_spoiler(description)
-            description = bbcode.remove_list(description)
+            description = bbcode.remove_img_resize(description)
+            # [code] uses a proportional font, so MediaInfo-like columns need [pre].
+            description = bbcode.convert_code_to_pre(description)
+            description = re.sub(r"\[(/?)mediainfo\]", r"[\1pre]", description, flags=re.IGNORECASE)
+            # Only an untitled [hide] collapses, so keep titles as bold text above it.
+            description = re.sub(r"\[(?:spoiler|hide|collapse|expand)=([^\]]+)\]", lambda m: f"[b]{m.group(1).strip()}[/b]\n[hide]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)(?:spoiler|collapse|expand)\]", r"[\1hide]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[h[1-6]\]", "[u][b]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/h[1-6]\]", "[/b][/u]", description, flags=re.IGNORECASE)
+            description = re.sub(
+                r"\[color=#([0-9a-f])([0-9a-f])([0-9a-f])\]",
+                lambda m: "[color=#" + "".join(c * 2 for c in m.groups()).lower() + "]",
+                description,
+                flags=re.IGNORECASE,
+            )
+            description = bbcode.clamp_size_tags(description, 7)
+            description = re.sub(r'\[url="([^"\]]+)"\]', r"[url=\1]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[align=(center|right|left)\](.*?)\[/align\]", r"[\1]\2[/\1]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[li\]", "[*]", description, flags=re.IGNORECASE)
+            # Tables are not supported, so keep one row per line.
+            description = re.sub(r"(?:\[/t[dh]\]\s*)?\[/tr\]", "\n", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/t[dh]\]\s*", " | ", description, flags=re.IGNORECASE)
+            description = re.sub(
+                r"\[(?:youtube|video)\]\s*([\w-]{11})\s*\[/(?:youtube|video)\]", r"[url]https://www.youtube.com/watch?v=\1[/url]", description, flags=re.IGNORECASE
+            )
+            description = re.sub(r"\[(?:youtube|video)\]\s*(https?://[^\[]+?)\s*\[/(?:youtube|video)\]", r"[url]\1[/url]", description, flags=re.IGNORECASE)
+            # [*] items render on their own; the list wrappers do not.
+            description = re.sub(
+                r"\[/?(?:align(?:=[^\]]*)?|list(?:=[^\]]*)?|ul|ol|li|table|tr|td|th|indent|user|alert|note|hr|s|strike|sup|sub)\]", "", description, flags=re.IGNORECASE
+            )
+
+        if tracker == "MTEAM":
+            # Supported tags were checked with docs/bbcode-benchmark.txt; MTEAM.generate_description converts the rest to Markdown.
+            description = bbcode.convert_comparison_to_centered(description, 1000)
+            description = bbcode.remove_img_resize(description)
+            description = re.sub(r'\[url="([^"\]]+)"\]', r"[url=\1]", description, flags=re.IGNORECASE)
+            description = bbcode.convert_headings_to_sizes(description)
+            description = re.sub(r"\[(/?)strike\]", r"[\1s]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)(?:pre|mediainfo)\]", r"[\1code]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[align=(center|right|left)\](.*?)\[/align\]", r"[\1]\2[/\1]", description, flags=re.IGNORECASE | re.DOTALL)
+            # No collapsible block exists, so show the content with its title in bold.
+            description = re.sub(r"\[(?:spoiler|hide|collapse|expand)=([^\]]+)\]", lambda m: f"[b]{m.group(1).strip()}[/b]\n", description, flags=re.IGNORECASE)
+            # [*] is read as Markdown emphasis; plain bullets render reliably.
+            description = re.sub(r"\[(?:\*|li)\]\s*", "• ", description, flags=re.IGNORECASE)
+            # Embeds are stripped, so link the video instead.
+            description = re.sub(
+                r"\[(?:youtube|video)\]\s*([\w-]{11})\s*\[/(?:youtube|video)\]", r"[url]https://www.youtube.com/watch?v=\1[/url]", description, flags=re.IGNORECASE
+            )
+            description = re.sub(r"\[(?:youtube|video)\]\s*(https?://[^\[]+?)\s*\[/(?:youtube|video)\]", r"[url]\1[/url]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/?(?:align(?:=[^\]]*)?|list(?:=[^\]]*)?|ul|ol|li|indent|note|hr|spoiler|hide|collapse|expand)\]", "", description, flags=re.IGNORECASE)
 
         if get_tracker_framework(tracker) == "NEXUSPHP":
             description = description.replace("[user]", "").replace("[/user]", "")
@@ -2832,23 +3088,48 @@ class DescriptionBuilder:
             description = re.sub(r"\n{3,}", "\n\n", description)
 
         if tracker == "SPEEDAPP":
-            description = bbcode.remove_img_resize(description)
-            description = bbcode.convert_named_spoiler_to_normal_spoiler(description)
-            description = description.replace("[note]", "Note: ").replace("[/note]", "").replace("[code]", "").replace("[/code]", "").replace("[*]", "• ")
-            description = bbcode.remove_spoiler(description)
-            description = bbcode.remove_list(description)
+            # Supported tags were checked with docs/bbcode-benchmark.txt; [code], [note], lists, headings and spoilers render.
+            description = bbcode.convert_comparison_to_centered(description, 1000)
+            # [img=N] is shown as a plain link; the width attribute form works.
+            description = re.sub(r"\[img=(\d+)(?:x\d+)?\]", r"[img width=\1]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)mediainfo\]", r"[\1code]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)strike\]", r"[\1s]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)(?:hide|collapse|expand)(=[^\]]*)?\]", r"[\1spoiler\2]", description, flags=re.IGNORECASE)
+            # Spoiler titles stop at the first space, so keep a multi-word title as bold text above the spoiler.
+            description = re.sub(r"\[spoiler=([^\]]*\s[^\]]*)\]", lambda m: f"[b]{m.group(1).strip()}[/b]\n[spoiler]", description, flags=re.IGNORECASE)
+            # Tables are not supported, so keep one row per line.
+            description = re.sub(r"(?:\[/t[dh]\]\s*)?\[/tr\]", "\n", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/t[dh]\]\s*", " | ", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/?(?:table|tr|td|th|indent)\]", "", description, flags=re.IGNORECASE)
+            # Only a video id embeds.
+            description = bbcode.convert_videos_to_youtube_ids(description)
 
         if tracker == "TORRENTLEECH":
-            description = description.replace("[center]", "<center>").replace("[/center]", "</center>")
+            # Supported tags were checked with docs/bbcode-benchmark.txt. The description is shown in a monospace
+            # pre-wrap block, so code tags are not needed, and HTML such as <center> renders.
+            description = bbcode.convert_comparison_to_centered(description, 1000)
+            # [center] only becomes an inline span that does not center anything.
+            description = re.sub(r"\[align=center\](.*?)\[/align\]", r"[center]\1[/center]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[(/?)center\]", r"<\1center>", description, flags=re.IGNORECASE)
             # TorrentLeech has no heading BBCode; render headings as bold text instead.
             description = re.sub(r"\[(/?)h[1-6]\]", r"[\1b]", description, flags=re.IGNORECASE)
-            description = re.sub(r"\[\*\]", "\n[*]", description, flags=re.IGNORECASE)
+            description = re.sub(r"(?<!\n)\[\*\]", "\n[*]", description, flags=re.IGNORECASE)
             description = re.sub(r"\[c\](.*?)\[/c\]", r"[code]\1[/code]", description, flags=re.IGNORECASE | re.DOTALL)
+            # Saving drops everything after an [hr] tag.
             description = re.sub(r"\[hr\]", "---", description, flags=re.IGNORECASE)
-            description = re.sub(r'\[img=[\d"x]+\]', "[img]", description, flags=re.IGNORECASE)
+            # Any [img] attribute produces broken markup.
+            description = bbcode.remove_img_resize(description)
+            description = re.sub(r"\[quote=[^\]]*\]", "[quote]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)strike\]", r"[\1s]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[th\](.*?)\[/th\]", r"[td][b]\1[/b][/td]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = bbcode.convert_videos_to_youtube_ids(description)
             description = description.replace("[*] ", "• ").replace("[*]", "• ").replace("[note]", "Note: ").replace("[/note]", "").replace("[code]", "").replace("[/code]", "")
-            description = bbcode.remove_list(description)
-            description = bbcode.convert_comparison_to_centered(description, 1000)
+            description = re.sub(
+                r"\[/?(?:list(?:=[^\]]*)?|align(?:=[^\]]*)?|right|left|indent|mediainfo|hide(?:=[^\]]*)?|collapse(?:=[^\]]*)?|expand(?:=[^\]]*)?)\]",
+                "",
+                description,
+                flags=re.IGNORECASE,
+            )
             description = bbcode.remove_spoiler(description)
             description = re.sub(r"\n{3,}", "\n\n", description)
 
@@ -2866,8 +3147,22 @@ class DescriptionBuilder:
             description = bbcode.convert_hide_to_spoiler(description)
             description = description.replace("[user]", "").replace("[/user]", "")
             description = description.replace("[hr]", "").replace("[/hr]", "")
-            description = description.replace("[ul]", "").replace("[/ul]", "")
-            description = description.replace("[ol]", "").replace("[/ol]", "")
+            # Tags below are shown as raw text by UNIT3D (checked with docs/bbcode-benchmark.txt).
+            description = re.sub(r"\[(/?)(?:collapse|expand)(=[^\]]*)?\]", r"[\1spoiler\2]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)strike\]", r"[\1s]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[(/?)mediainfo\]", r"[\1code]", description, flags=re.IGNORECASE)
+            # A quoted URL becomes a "Broken link".
+            description = re.sub(r'\[url="([^"\]]+)"\]', r"[url=\1]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[align=(center|right|left)\](.*?)\[/align\]", r"[\1]\2[/\1]", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[align=justify\](.*?)\[/align\]", r"\1", description, flags=re.IGNORECASE | re.DOTALL)
+            description = re.sub(r"\[/?indent\]", "", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[ul\]", "[list]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[ol\]", "[list=1]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/(?:ul|ol)\]", "[/list]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[li\]", "[*]", description, flags=re.IGNORECASE)
+            description = re.sub(r"\[/li\]", "", description, flags=re.IGNORECASE)
+            # Only a video id embeds; a full URL is shown as a raw tag around a link.
+            description = bbcode.convert_videos_to_youtube_ids(description)
             description = bbcode.remove_extra_lines(description)
             for index, comparison in enumerate(comparisons):
                 description = description.replace(f"\x00COMPARISON{index}\x00", comparison)

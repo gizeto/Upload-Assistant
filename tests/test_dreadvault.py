@@ -1,8 +1,8 @@
 import asyncio
 
-import langcodes
 import pytest
 
+from src import language_names
 from src.audio import AudioManager
 from src.get_name import NameManager
 from src.languages import LanguagesManager
@@ -582,7 +582,7 @@ def test_dreadvault_adds_foreign_audio_language_before_source_for_yearless_dvd_r
 def test_dreadvault_never_adds_trump_suffix_for_exact_match():
     meta = Meta(
         name="Example Movie 2001 1080p BluRay DD 5.1 x264-GRP",
-        trump_reason="exact_match",
+        trump_plans={"DREADVAULT": {"tracker": "DREADVAULT", "reported_id": "7", "reported_name": "Older release", "reason": "exact_match"}},
         language_checked=True,
     )
 
@@ -943,7 +943,7 @@ def test_dreadvault_naming_guide(facts, expected, tmp_path):
                 "@type": "Audio",
                 "StreamOrder": str(index + 1),
                 "Default": "Yes" if index == 0 else "No",
-                "Language": langcodes.find(language).language if language else "",
+                "Language": language_names.find(language).language if language else "",
                 "Title": title,
                 "Format": audio_format,
                 "Format_Profile": "Layer 3" if codec == "MP3" else "",

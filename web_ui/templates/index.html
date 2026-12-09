@@ -102,6 +102,7 @@
     <script>
       window.UA_APP_VERSION = {{ app_version | tojson }};
       window.UA_CSRF_TOKEN = {{ csrf_token | tojson }};
+      window.UA_DEBUG_TOOLS = {{ (ua_debug_tools | default(false)) | tojson }};
       window.UA_CLI_ARGUMENTS = {{ cli_arguments | tojson }};
       window.UA_MAX_UPLOAD_PATHS = {{ max_upload_paths | tojson }};
     </script>
@@ -141,8 +142,11 @@
     <script src="{{ url_for('static', filename='js/tracker_layout.js') }}"></script>
     <script src="{{ url_for('static', filename='js/unit3d_bbcode.js') }}"></script>
     <script src="{{ url_for('static', filename='js/argument_builder.js') }}"></script>
+    <!-- Transform JSX only; Babel's default ES5 output takes seconds per load. -->
     <script
       type="text/babel"
+      data-presets="react"
+      data-plugins="transform-strict-mode"
       src="{{ url_for('static', filename='js/app.js') }}"
     ></script>
   </body>

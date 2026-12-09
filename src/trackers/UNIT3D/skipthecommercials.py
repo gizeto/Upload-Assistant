@@ -4,19 +4,31 @@ from typing import Any, ClassVar
 
 from src.console import logger
 from src.get_desc import DescriptionBuilder
-from src.manual_input import confirm_override
 from src.meta import Meta
 from src.rehostimages import ImageHostPolicy, RehostImagesManager
 from src.trackers.common import Common
+from src.trackers.naming import BLU_EDITION_TERMS, VideoNameRules, build_video_name
 from src.trackers.UNIT3D import UNIT3D
 
 Config = dict[str, Any]
+
+# STC's guide follows Aither's template, but a foreign-language label sits right before the audio
+# ("NF WEB-DL FRENCH DD+ 5.1"), and DVD-sourced releases omit resolution and video codec.
+STC_NAME_RULES = VideoNameRules(
+    language_slot="before_audio",
+    english_dub_only=True,
+    edition_terms=BLU_EDITION_TERMS,
+    honor_manual_year_on_tv=True,
+)
 
 
 class SkipTheCommercials(UNIT3D):
     """
     SkipTheCommercials (STC) is a Private Torrent Tracker for TV and
     documentary movies.
+
+    Naming guide: https://skipthecommercials.xyz/wikis/3
+    Synced with: last updated May 24, 2026.
     """
 
     # Options of the ID fields, offered in the Web UI preview (the getters ignore mapping_only).
@@ -55,6 +67,11 @@ class SkipTheCommercials(UNIT3D):
         self.common = Common(config)
         self.rehost_images_manager = RehostImagesManager(config)
 
+    async def get_name(self, meta: Meta) -> dict[str, str]:
+        # A manual --name or a type outside the guide falls back to the generic name.
+        name = await build_video_name(meta, STC_NAME_RULES, self.tracker)
+        return {"name": name} if name else await super().get_name(meta)
+
     async def get_type_id(
         self,
         meta: Meta,
@@ -72,24 +89,23 @@ class SkipTheCommercials(UNIT3D):
         return {"type_id": type_id}
 
     async def get_additional_checks(self, meta: Meta) -> bool:
+        passed = True
         category = str(meta.category).upper()
         combined_genres = meta.combined_genres if isinstance(meta.combined_genres, list) else [genre.strip() for genre in str(meta.combined_genres).split(",") if genre.strip()]
         documentary_metadata = [*(meta.genres or []), *(meta.keywords or []), *combined_genres]
         is_documentary = any(str(value).strip().lower() in {"documentary", "documentaries"} for value in documentary_metadata)
 
         if category != "TV" and not (category == "MOVIE" and is_documentary):
-            if not meta.unattended:
-                logger.info(f"{self.tracker}: [bold red]Only TV and documentary movie uploads are allowed at {self.tracker}.[/bold red]")
+            logger.info(f"{self.tracker}: [bold red]Only TV and documentary movie uploads are allowed at {self.tracker}.[/bold red]")
             return False
 
         genres = ", ".join(str(value) for value in [*(meta.keywords or []), *combined_genres])
         adult_keywords = ["xxx", "erotic", "porn", "adult", "orgy", "hentai", "adult animation", "softcore"]
         if any(re.search(rf"(^|,\s*){re.escape(keyword)}(\s*,|$)", genres, re.IGNORECASE) for keyword in adult_keywords):
             logger.info(f"{self.tracker}: [bold red]Porn is not allowed at {self.tracker}.[/bold red]")
-            if not await confirm_override(meta):
-                return False
+            passed = False
 
-        return True
+        return passed
 
     async def get_description(self, meta: Meta) -> dict[str, str]:
         return {
@@ -98,5 +114,6 @@ class SkipTheCommercials(UNIT3D):
                 mediainfo=False,
                 nfo=False,
                 approved_image_hosts=self.approved_image_hosts,
+                image_host_mapping=self.image_host_policy.url_host_mapping,
             )
         }

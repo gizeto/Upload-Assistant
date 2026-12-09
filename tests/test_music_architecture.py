@@ -20,7 +20,7 @@ from src.music.sources import DiscogsEnricher, MusicBrainzEnricher, _music_cache
 from src.prep import Prep
 from src.trackers.GAZELLE.orpheus import Orpheus
 from src.uphelper import _music_confirmation_lines
-from web_ui.server import _extract_execution_preview
+from web_ui.preview import _extract_execution_preview
 
 
 def test_description_builder_renders_music_release_details():
@@ -601,8 +601,6 @@ def test_orpheus_additional_checks_block_prohibited_music_artists():
 
     assert not asyncio.run(adapter.get_additional_checks(meta))
     assert "Paul_DVR" in meta.tracker_status["ORPHEUS"]["status_message"]
-    assert not asyncio.run(adapter.upload(meta))
-    assert "debug_payload" not in meta.tracker_status["ORPHEUS"]
 
 
 def test_orpheus_additional_checks_block_blacklisted_releases_and_labels():

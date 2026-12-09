@@ -13,7 +13,7 @@ import aiofiles
 import httpx
 from PIL import Image
 
-from src import payload_preview
+from src import language_names, payload_preview
 from src.cogs.redaction import Redaction
 from src.console import logger
 from src.meta import Meta
@@ -278,7 +278,7 @@ class Suio:
         with contextlib.suppress(Exception):
             import langcodes
 
-            orig_name = langcodes.Language.get(orig_code).display_name().lower()
+            orig_name = language_names.display_name(langcodes.Language.get(orig_code)).lower()
             if orig_name in lang_str or lang_str in orig_name:
                 return True
         # Common code to name mapping fallbacks
@@ -494,7 +494,7 @@ class Suio:
             logger.debug(f"{self.tracker}: [cyan]Upload (DEBUG MODE):[/cyan]")
             logger.debug(f"{self.tracker}: User: {username}")
             logger.debug(f"{self.tracker}: Fields:")
-            logger.debug(Redaction.redact_private_info(data))
+            logger.debug(Redaction.redact_private_info(data), extra={"markup": False})
             logger.debug(f"{self.tracker}: Files:")
             logger.debug({k: v[0] for k, v in files.items()})
             status_dict["status_message"] = "Debug mode enabled, skipping upload."

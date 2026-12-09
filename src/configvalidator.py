@@ -6,9 +6,10 @@ Validates the user's config.py against expected structure and types.
 
 import math
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeIs, cast
 
 from src.app_paths import STATE_DIR
+from src.upload_schedule import parse_duration
 
 # Required top-level sections
 REQUIRED_SECTIONS = ["DEFAULT", "TRACKERS"]
@@ -29,6 +30,7 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "update_notification_cache_hours": (str, int, float),
     "webui_keep_uploads_on_disconnect": (bool,),
     "webui_unattended_prompt_timeout": (str, int, float),
+    "webui_debug_tools": (bool,),
     "tmdb_api": (str,),
     "tvdb_api": (str,),
     "tvdb_token": (str,),
@@ -40,6 +42,7 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "image_upload_concurrency": (str, int),
     "image_upload_delay": (str, float, int),
     "imgbb_api": (str,),
+    "freeimage_api": (str,),
     "catbox_userhash": (str,),
     "lostimg_api": (str,),
     "lensdump_api": (str,),
@@ -86,6 +89,7 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "threads": (str, int),
     "ffmpeg_limit": (bool,),
     "multiScreens": (str, int),
+    "pack_mediainfo": (bool,),
     "pack_thumb_size": (str, int),
     "charLimit": (str, int),
     "fileLimit": (str, int),
@@ -131,6 +135,17 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "post_upload_hooks": (list, tuple),
     "post_upload_inprocess_hooks": (list, tuple),
     "post_upload_hook_timeout": (str, int, float),
+    "notifications_enabled": (bool,),
+    "notification_events": (list, tuple),
+    "notification_timeout": (str, int, float),
+    "notify_discord_webhook_url": (str,),
+    "notify_telegram_bot_token": (str,),
+    "notify_telegram_chat_id": (str, int),
+    "notify_ntfy_server": (str,),
+    "notify_ntfy_topic": (str,),
+    "notify_ntfy_token": (str,),
+    "notify_pushover_user_key": (str,),
+    "notify_pushover_app_token": (str,),
     "show_upload_duration": (bool,),
     "print_tracker_messages": (bool,),
     "print_tracker_links": (bool,),
@@ -141,6 +156,10 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "cross_seed_check_everything": (bool,),
     "auto_mode": (bool, str),
     "google_books_api_key": (str,),
+    "tpdb_api_key": (str,),
+    "blvckout_api_key": (str,),
+    "xxx_metadata_lookup": (bool,),
+    "xxx_generate_names": (bool,),
     "mam_api_key": (str,),
     "mam_id": (str,),
     "ggn_api_key": (str,),
@@ -151,9 +170,12 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
     "qbit_bandwidth_control_after_usenet": (bool,),
     "qbit_bandwidth_threshold": (str, int),
     "qbit_bandwidth_time": (str, int),
+    "upload_interval": (str, int),
     "music_enrichment_enabled": (bool,),
     "music_discogs_token": (str,),
     "stats_enabled": (bool,),
+    "history_enabled": (bool,),
+    "history_retention_days": (str, int, float),
     "metadata_cache_enabled": (bool,),
     "metadata_cache_dir": (str,),
     "metadata_cache_default_ttl_hours": (int,),
@@ -168,6 +190,7 @@ DEFAULT_KEY_TYPES: dict[str, tuple[type, ...]] = {
 # Valid image hosts
 VALID_IMAGE_HOSTS = [
     "catbox",
+    "freeimage",
     "imgbb",
     "imgbox",
     "pixhost",
@@ -177,6 +200,7 @@ VALID_IMAGE_HOSTS = [
     "dalexni",
     "zipline",
     "midnightscene",
+    "luminapix",
     "passtheimage",
     "seedpool_cdn",
     "sharex",
@@ -189,11 +213,13 @@ VALID_IMAGE_HOSTS = [
 # Image hosts that require API keys and their corresponding config key names
 IMAGE_HOST_API_KEYS: dict[str, str] = {
     "imgbb": "imgbb_api",
+    "freeimage": "freeimage_api",
     "lostimg": "lostimg_api",
     "lensdump": "lensdump_api",
     "ptscreens": "ptscreens_api",
     "onlyimage": "onlyimage_api",
     "dalexni": "dalexni_api",
+    "luminapix": "luminapix_api",
     "passtheimage": "passtheima_ge_api",
     "seedpool_cdn": "seedpool_cdn_api",
     "sharex": "sharex_api_key",
@@ -288,6 +314,14 @@ class ConfigValidationWarning:
         return f"{location} {self.message}" if location else self.message
 
 
+def _is_obj_seq(value: object) -> TypeIs[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_obj_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
 def _as_dict(value: Any) -> dict[str, Any]:
     """Return value as a typed dictionary, or an empty dictionary."""
     return cast(dict[str, Any], value) if isinstance(value, dict) else {}
@@ -298,7 +332,7 @@ def _inactive_hook_files(default: dict[str, Any]) -> list[str]:
     configured: set[str] = set()
     for key in ("post_upload_hooks", "post_upload_inprocess_hooks"):
         names = default.get(key, [])
-        if isinstance(names, (list, tuple)):
+        if _is_obj_seq(names):
             configured.update(Path(name.strip()).as_posix() for name in names if isinstance(name, str) and name.strip())
     try:
         return sorted(path.relative_to(HOOKS_DIR).as_posix() for path in HOOKS_DIR.rglob("*.py") if path.relative_to(HOOKS_DIR).as_posix() not in configured)
@@ -366,7 +400,7 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
         default_trackers_val = trackers_section.get("default_trackers", "")
         if isinstance(default_trackers_val, str) and default_trackers_val.strip():
             active_trackers = [t.strip().upper() for t in default_trackers_val.split(",") if t.strip()]
-        elif isinstance(default_trackers_val, list):
+        elif _is_obj_list(default_trackers_val):
             active_trackers = [t.strip().upper() for t in default_trackers_val if isinstance(t, str) and t.strip()]
         else:
             active_trackers = []
@@ -422,7 +456,7 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
                 # String is valid - gets converted to single-item list at runtime
                 if injecting_list.strip():
                     injecting_clients = [injecting_list.strip()]
-            elif isinstance(injecting_list, list):
+            elif _is_obj_list(injecting_list):
                 # List is valid - validate each item
                 for i, item in enumerate(injecting_list):
                     if item and isinstance(item, str) and item.strip():
@@ -446,7 +480,7 @@ def validate_config(config: Any, active_trackers: list[str] | None = None, activ
         searching_list = default_section.get("searching_client_list")
         searching_clients: list[str] = []
         if searching_list is not None:
-            if isinstance(searching_list, list):
+            if _is_obj_list(searching_list):
                 for i, item in enumerate(searching_list):
                     if item and isinstance(item, str) and item.strip():
                         searching_clients.append(item.strip())
@@ -573,6 +607,28 @@ def _validate_default_section(default: dict[str, Any]) -> tuple[list[str], list[
                     f"Invalid value '{upload_order}' for upload_order. Must be one of: 'concurrent', 'usenet', 'tracker'", key="upload_order", section="DEFAULT"
                 )
             )
+
+    if default.get("upload_interval") is not None:
+        try:
+            parse_duration(default["upload_interval"])
+        except ValueError as error:
+            errors.append(f"DEFAULT['upload_interval'] is invalid: {error}")
+
+    retention = default.get("history_retention_days")
+    if retention is not None:
+        # Mirrors src.upload_history.history_retention_days, where True/False and
+        # unparsable values keep entries forever.
+        message = ""
+        if isinstance(retention, bool):
+            message = "Must be a number of days; true or false keeps entries forever"
+        else:
+            try:
+                if int(retention) < 0:
+                    message = "Must be 0 (keep forever) or a positive number of days"
+            except TypeError, ValueError, OverflowError:
+                message = "Must be a whole number of days; this value keeps entries forever"
+        if message:
+            warnings.append(ConfigValidationWarning(message, key="history_retention_days", section="DEFAULT"))
 
     if "embed_dupe_links" in default:
         warnings.append(
@@ -763,7 +819,7 @@ def _validate_trackers_section(trackers: dict[str, Any], active_trackers: list[s
         for field in list_fields:
             if field in tracker_config_dict:
                 value = tracker_config_dict[field]
-                if not isinstance(value, list) or any(not isinstance(tag, str) or not tag.strip() for tag in value):
+                if not _is_obj_list(value) or any(not isinstance(tag, str) or not tag.strip() for tag in value):
                     warnings.append(
                         ConfigValidationWarning(
                             f"'{field}' must be a list of non-empty strings, got {type(value).__name__}: {value!r}",
@@ -818,7 +874,7 @@ def _validate_torrent_clients_section(clients: dict[str, Any]) -> tuple[list[str
         # Check path mappings have matching lengths
         local_paths = client_config_dict.get("local_path", [])
         remote_paths = client_config_dict.get("remote_path", [])
-        if isinstance(local_paths, list) and isinstance(remote_paths, list):
+        if _is_obj_list(local_paths) and _is_obj_list(remote_paths):
             local_paths_list = local_paths
             remote_paths_list = remote_paths
             if len(local_paths_list) != len(remote_paths_list) and local_paths_list and remote_paths_list:

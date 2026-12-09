@@ -4,20 +4,30 @@ import json
 import re
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeIs
 
 _CATALOG_DIR = Path(__file__).resolve().parent.parent / "data" / "unit3d_catalogs"
 
 COMPACT_SECTIONS = ("regions", "distributors")
 
 
+def _is_obj_dict(val: object) -> TypeIs[dict[object, object]]:
+    return isinstance(val, dict)
+
+
 def expand_catalog_section(catalog: dict[str, Any], default: dict[str, Any], section: str) -> dict[str, str]:
     """Expand only the explicitly referenced default IDs, then apply differences."""
     entries: dict[str, str] = {}
     baseline = default.get(section, {})
-    references = catalog.get("default_ids", {}).get(section, [])
-    if not isinstance(references, list):
+    default_ids_obj: object = catalog.get("default_ids")
+    references_raw: object = []
+    if default_ids_obj is not None and not _is_obj_dict(default_ids_obj):
+        raise ValueError("default_ids must be an object")
+    if _is_obj_dict(default_ids_obj):
+        references_raw = default_ids_obj.get(section, [])
+    if not isinstance(references_raw, list):
         raise ValueError(f"default_ids.{section} must be a list")
+    references: list[object] = list(references_raw)
     for reference in references:
         match = re.fullmatch(r"([1-9]\d*)(?:-([1-9]\d*))?", str(reference))
         if not match:
@@ -178,3 +188,11 @@ def region_choices(tracker: str = "") -> list[tuple[str, str]]:
     """``(id, code)`` pairs of a tracker's regions, sorted by code."""
     _, reverse = _load_region_maps(tracker.strip().lower() or "default")
     return sorted(((str(id_value), code) for id_value, code in reverse.items()), key=lambda item: item[1])
+
+
+@cache
+def classification_choices(tracker: str, section: str) -> tuple[tuple[str, str], ...]:
+    """Tracker-specific category, type or resolution options in catalog order."""
+    path = _CATALOG_DIR / f"{tracker.lower()}.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    return tuple(catalog[section].items())

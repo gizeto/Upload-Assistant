@@ -7,12 +7,23 @@ from typing import Any, cast
 import aiofiles
 
 from src.console import logger
-from src.exceptions import NoAudioMediaError
+from src.exceptions import NoAudioMediaError, UnreadableMediaError
 from src.mediainfo import MediaInfo
 from src.meta import Meta
 
 # Seconds before telling the user that MediaInfo is still reading the file.
 MEDIAINFO_SLOW_NOTICE_SECONDS = 5.0
+
+
+def is_unmapped_dvd_track(track: dict[str, Any]) -> bool:
+    """Return True for a DVD IFO stream that no program chain plays.
+
+    Some authoring tools declare all 8 audio and 32 subpicture slots in the
+    IFO. MediaInfo lists every slot but only gives an ID to the streams a
+    program chain enables, so a track without an ID is not on the disc.
+    """
+    track_id = track.get("ID")
+    return not track_id or isinstance(track_id, dict)
 
 
 async def mi_resolution(
@@ -97,7 +108,7 @@ async def export_info(
     isdir: bool,  # noqa: ARG001 - retained for existing callers
     folder_id: str,
     base_dir: str,
-    is_dvd: bool = False,  # noqa: ARG001 - retained for existing callers
+    is_dvd: bool = False,
 ) -> dict[str, Any]:
     def filter_mediainfo(data: dict[str, Any]) -> dict[str, Any]:
         media = data.get("media")
@@ -123,8 +134,10 @@ async def export_info(
 
         for track in tracks:
             track_type = track.get("@type")
+            if is_dvd and track_type in ("Audio", "Text") and is_unmapped_dvd_track(track):
+                continue
             if track_type == "General":
-                general_track = {
+                general_track: dict[str, Any] = {
                     "@type": track_type,
                     "UniqueID": track.get("UniqueID", {}),
                     "VideoCount": track.get("VideoCount", {}),
@@ -386,6 +399,11 @@ def validate_mediainfo(meta: Meta, settings: bool = False) -> bool:
         tracks = mediainfo_data["media"]["track"]
         track_names = [str(track.get("@type", "Unknown")) for track in tracks]
         logger.debug(f"[cyan]MediaInfo tracks: {', '.join(track_names)}[/cyan]")
+        # A preallocated or partly downloaded file has no readable header, so MediaInfo reports only General.
+        if not any(track.get("@type", "") in ("Video", "Audio") for track in tracks):
+            raise UnreadableMediaError(
+                "MediaInfo found no video or audio streams. The file may still be downloading, be preallocated by the torrent client, or be unreadable from this machine."
+            )
         has_audio = any(track.get("@type", "") == "Audio" for track in tracks)
 
         if not has_audio:

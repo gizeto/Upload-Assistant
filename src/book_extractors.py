@@ -12,6 +12,11 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+try:
+    import rarfile
+except ImportError:
+    rarfile = None
+
 from src.console import logger
 
 
@@ -183,22 +188,19 @@ def extract_cbr_cbz_metadata(filepath: str) -> dict[str, Any]:
         except Exception as e:
             logger.debug(f"[yellow]Debug: Error reading CBZ zip archive: {e}[/yellow]")
     elif ext == ".cbr":
-        try:
-            import rarfile
-
-            has_rarfile = True
-        except ImportError:
-            logger.debug("[yellow]Debug: rarfile library not available for CBR metadata extraction.[/yellow]")
-            has_rarfile = False
-
-        if has_rarfile:
+        if rarfile is not None:
             try:
                 with rarfile.RarFile(filepath, "r") as r:
-                    xml_name = next((name for name in r.namelist() if name.lower().endswith("comicinfo.xml")), None)
+                    names = [str(n) for n in r.namelist()]  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                    xml_name = next((name for name in names if name.lower().endswith("comicinfo.xml")), None)
                     if xml_name:
-                        xml_data = r.read(xml_name)
+                        xml_raw: object = r.read(xml_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                        if isinstance(xml_raw, (bytes, bytearray)):
+                            xml_data = bytes(xml_raw)
             except Exception as e:
                 logger.debug(f"[yellow]Debug: Error reading CBR rar archive: {e}[/yellow]")
+        else:
+            logger.debug("[yellow]Debug: rarfile library not available for CBR metadata extraction.[/yellow]")
 
     if not xml_data:
         return metadata
@@ -284,7 +286,7 @@ def extract_mobi_metadata(mobi_path: str) -> dict[str, Any]:
 
     tempdir = None
     try:
-        tempdir, _ = mobi.extract(mobi_path)
+        tempdir, _ = mobi.extract(mobi_path)  # pyright: ignore[reportUnknownMemberType]
 
         # Search for any .opf file in the tempdir
         opf_path = None
@@ -394,6 +396,13 @@ def validate_isbn_checksum(candidate: str) -> str | None:
 
 ISBN_CANDIDATE_RE = re.compile(r"\b(?:ISBN(?:-1[03])?:?\s*)?((?:97[89][- ]?)?\d(?:[- ]?\d){8,11}[- ]?[\dX])\b", re.IGNORECASE)
 COPYRIGHT_PAGE_RE = re.compile(r"copyright|©|all rights reserved|todos os direitos reservados|derechos reservados", re.IGNORECASE)
+# Matched against a whole line, so "Índices para catálogo sistemático" on a copyright page is not a heading.
+CONTENTS_HEADING_RE = re.compile(
+    r"(?:(?:table of )?contents|sum[aá]rio|[ií]ndice(?: geral)?|conte[uú]dos?|contenido|table des mati[eè]res|sommaire|inhalt(?:sverzeichnis)?)\s*:?",
+    re.IGNORECASE,
+)
+# A single ellipsis counts only as the leader before an entry's page number.
+TOC_LEADER_RE = re.compile(r"(?:\.\s?){5,}|…{3,}|…[ \t]*\d+[ \t]*$", re.MULTILINE)
 
 
 def _page_search_order(num_pages: int, edge: int = 30) -> list[int]:
@@ -435,12 +444,48 @@ def find_copyright_page(doc: Any, max_pages: int = 30, with_isbn: bool = False) 
     return None
 
 
+def _normalized(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def find_contents_page(doc: Any, max_pages: int = 30) -> int | None:
+    """Return the table of contents page of an open PyMuPDF document.
+
+    Tries the outline entry for the contents, then a front or back page headed
+    like one, then a front or back page of dotted leaders.
+    """
+    num_pages = len(doc)
+    with contextlib.suppress(Exception):
+        outline = [(_normalized(str(title)), page) for _level, title, page, *_ in doc.get_toc()]
+        contents_targets = [page for title, page in outline if CONTENTS_HEADING_RE.fullmatch(title)]
+        titles = {title for title, _page in outline if len(title) >= 4 and not CONTENTS_HEADING_RE.fullmatch(title)}
+        for page in contents_targets if titles else []:
+            # Outline pages are 1-based; unresolved targets are -1.
+            if not 0 < page <= num_pages:
+                continue
+            # Some outlines point at a page without the list, so require it to name other chapters.
+            # Whole-title matches, so "Part II" on the page does not also count as "Part I".
+            text = _normalized(_page_text(doc, page - 1))
+            if sum(re.search(rf"(?<!\w){re.escape(chapter)}(?!\w)", text) is not None for chapter in titles) >= min(2, len(titles)):
+                return page - 1
+    leader_page = None
+    for page_num in _page_search_order(num_pages, max_pages)[: min(num_pages, 2 * max_pages)]:
+        text = _page_text(doc, page_num)
+        # Page numbers or running headers can come before the heading.
+        top_lines = [line.strip() for line in text.splitlines() if line.strip()][:3]
+        if any(CONTENTS_HEADING_RE.fullmatch(line) for line in top_lines):
+            return page_num
+        if leader_page is None and len(TOC_LEADER_RE.findall(text)) >= 5:
+            leader_page = page_num
+    return leader_page
+
+
 def extract_isbn_from_pdf(pdf_path: str) -> str | None:
-    """Search for and extract a valid ISBN from a PDF file using PyMuPDF (fitz)."""
+    """Search for and extract a valid ISBN from a PDF file using PyMuPDF."""
     try:
-        import fitz
+        import pymupdf
     except ImportError:
-        logger.debug("[yellow]Debug: PyMuPDF (fitz) is not installed. Skipping PDF ISBN extraction.[/yellow]")
+        logger.debug("[yellow]Debug: PyMuPDF is not installed. Skipping PDF ISBN extraction.[/yellow]")
         return None
 
     if not Path(pdf_path).is_file():
@@ -449,9 +494,9 @@ def extract_isbn_from_pdf(pdf_path: str) -> str | None:
     try:
         # Disable mupdf display errors to avoid spamming console
         with contextlib.suppress(Exception):
-            fitz.TOOLS.mupdf_display_errors(False)
+            pymupdf.TOOLS.mupdf_display_errors(False)  # pyright: ignore[reportUnknownMemberType]
 
-        with fitz.open(pdf_path) as doc:
+        with pymupdf.open(pdf_path) as doc:
             found = find_isbn_page(doc)
             if found:
                 page_num, isbn = found
@@ -488,7 +533,7 @@ def date_event_from_str(event_str: str | None) -> str | None:
     return None
 
 
-def get_attr_ignore_ns(elem: ET.Element, attr_name: str) -> str | None:
+def get_attr_ignore_ns(elem: ET.Element[Any], attr_name: str) -> str | None:
     if attr_name in elem.attrib:
         return elem.attrib[attr_name]
     for k, v in elem.attrib.items():
@@ -542,7 +587,7 @@ def get_epubmeta_output(epub_path: str) -> str | None:
                 return None
 
             # Collect refinements
-            refinements = []
+            refinements: list[dict[str, str]] = []
             for child in metadata_elem:
                 tag = child.tag.split("}")[-1]
                 if tag == "meta":
@@ -554,27 +599,27 @@ def get_epubmeta_output(epub_path: str) -> str | None:
                         text = (child.text or "").strip()
                         refinements.append({"refId": ref_id, "refProp": prop, "refScheme": scheme, "refText": text})
 
-            def find_refinement(ref_id, prop):
+            def find_refinement(ref_id: str, prop: str) -> dict[str, str] | None:
                 for r in refinements:
                     if r["refId"] == ref_id and r["refProp"] == prop:
                         return r
                 return None
 
-            identifiers = []
-            titles = []
-            languages = []
-            contributors = []
-            creators = []
-            dates_map = {}
-            sources = []
-            m_type = None
-            coverages = []
-            descriptions = []
-            formats = []
-            publishers = []
-            relations = []
-            rights = []
-            subjects = []
+            identifiers: list[dict[str, str | None]] = []
+            titles: list[dict[str, Any]] = []
+            languages: list[str] = []
+            contributors: list[dict[str, Any]] = []
+            creators: list[dict[str, Any]] = []
+            dates_map: dict[str, str] = {}
+            sources: list[dict[str, str | None]] = []
+            m_type: str | None = None
+            coverages: list[str] = []
+            descriptions: list[dict[str, str | None]] = []
+            formats: list[str] = []
+            publishers: list[str] = []
+            relations: list[str] = []
+            rights: list[str] = []
+            subjects: list[str] = []
 
             for child in metadata_elem:
                 tag = child.tag.split("}")[-1]
@@ -628,7 +673,7 @@ def get_epubmeta_output(epub_path: str) -> str | None:
                             with contextlib.suppress(ValueError):
                                 creator_seq = int(ref_seq["refText"])
 
-                    item = {"role": role_val, "file_as": file_as_val, "creator_seq": creator_seq, "text": text}
+                    item: dict[str, Any] = {"role": role_val, "file_as": file_as_val, "creator_seq": creator_seq, "text": text}
                     if tag == "creator":
                         creators.append(item)
                     else:
@@ -690,12 +735,12 @@ def get_epubmeta_output(epub_path: str) -> str | None:
                     subjects.append(text)
 
             # Build formatted lines
-            lines = []
+            lines: list[str] = []
             lines.append("package")
             lines.append(f"  version: {version}")
             lines.append(f"  unique-identifier: {unique_id}")
 
-            def format_subline(key, val):
+            def format_subline(key: str, val: object) -> str:
                 if val is None or val == "":
                     return ""
                 return f"  {key}: {val}"

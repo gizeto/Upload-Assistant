@@ -94,6 +94,7 @@ class HawkeUno(UNIT3D):
             "onlyimage.org": "onlyimage",
             "ptscreens.com": "ptscreens",
             "passtheimage.me": "passtheimage",
+            "passtheima.ge": "passtheimage",
         },
         approved_image_hosts,
     )
@@ -243,8 +244,7 @@ class HawkeUno(UNIT3D):
                             logger.debug(f"{self.tracker}: Found CRF value: {crf_match.group(1)}")
                             crf_value = float(crf_match.group(1))
                             if crf_value > 22:
-                                if not meta.unattended:
-                                    logger.info(f"{self.tracker}: CRF value too high: {crf_value} for HawkeUno")
+                                logger.info(f"{self.tracker}: CRF value too high: {crf_value} for HawkeUno")
                                 return False
                         else:
                             logger.debug(f"{self.tracker}: No CRF value found in encoding settings.")
@@ -259,8 +259,7 @@ class HawkeUno(UNIT3D):
                                     bit_rate_kbps = bit_rate_num / 1000
 
                                     if bit_rate_kbps < 3000:
-                                        if not meta.unattended:
-                                            logger.info(f"{self.tracker}: Video bitrate too low: {bit_rate_kbps:.0f} kbps for HawkeUno")
+                                        logger.info(f"{self.tracker}: Video bitrate too low: {bit_rate_kbps:.0f} kbps for HawkeUno")
                                         return False
 
         return should_continue
@@ -293,8 +292,11 @@ class HawkeUno(UNIT3D):
             mediainfo=False,
             nfo=False,
             approved_image_hosts=self.approved_image_hosts,
+            image_host_mapping=self.image_host_policy.url_host_mapping,
             signature=f"[right][url=https://github.com/wastaken7/Upload-Assistant][size=8]{meta.ua_signature}[/size][/url][/right]",
         )
+        # get_data does not call UNIT3D.get_data, so fit the file it uploads here.
+        desc = self.fit_description(meta, desc)
         async with aiofiles.open(f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/[{self.tracker}]DESCRIPTION.txt", "w", encoding="utf-8") as f:
             await f.write(desc)
 
@@ -334,7 +336,7 @@ class HawkeUno(UNIT3D):
         resolved_id = resolution_id.get(meta_resolution, "10")
         return {"resolution_id": resolved_id}
 
-    async def get_type_id(self, meta: Meta, media_type: str = "", reverse: bool = False, mapping_only: bool = False) -> dict[str, str]:
+    async def get_type_id(self, meta: Meta, type: str = "", reverse: bool = False, mapping_only: bool = False) -> dict[str, str]:
         type_id = {
             "DISC": "1",
             "REMUX": "2",
@@ -348,8 +350,8 @@ class HawkeUno(UNIT3D):
             return type_id
         if reverse:
             return {v: k for k, v in type_id.items()}
-        if media_type:
-            return {"type_id": type_id.get(media_type, "0")}
+        if type:
+            return {"type_id": type_id.get(type, "0")}
         meta_type = meta.type or ""
         resolved_id = type_id.get(meta_type, "0")
         return {"type_id": resolved_id}
@@ -596,7 +598,7 @@ class HawkeUno(UNIT3D):
 
         if meta.debug:
             logger.debug(f"{self.tracker}: [cyan]Request Data:")
-            logger.debug(Redaction.redact_private_info(data))
+            logger.debug(Redaction.redact_private_info(data), extra={"markup": False})
             status_dict["status_message"] = "Debug mode enabled, not uploading."
             await self.common.create_torrent_for_upload(meta, f"{self.tracker}_DEBUG", f"{self.tracker}_DEBUG", announce_url="https://fake.tracker")
             return True
@@ -629,7 +631,8 @@ class HawkeUno(UNIT3D):
                 error_json = e.response.json()
                 details = error_json.get("data") or ""
                 if isinstance(details, list):
-                    details = "; ".join(str(detail) for detail in details)
+                    details_list: list[object] = list(details)
+                    details = "; ".join(str(detail) for detail in details_list)
                 detail_text = f"{error_json.get('message') or ''} {details}".strip()
                 if detail_text:
                     msg = f"HTTP {e.response.status_code} - {detail_text}"

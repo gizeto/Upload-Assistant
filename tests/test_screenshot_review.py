@@ -16,9 +16,12 @@ from src.screenshot_review import (
     add_screenshot,
     apply_staged_remote_uploads,
     delete_screenshot,
+    discard_remote_images,
+    group_target_count,
     image_version,
     list_review_items,
     list_screenshots,
+    replace_screenshot,
     staged_remote_uploads,
     target_count,
     undo_remote_replacement,
@@ -80,6 +83,18 @@ def test_delete_disc_screenshot_preserves_main_target_and_other_groups(release_d
     assert [item.path for item in remaining] == [main]
     assert target_count(release_dir, 6) == 6
     assert manifest_files(release_dir.parent.parent, release_dir.name, "PLAYLIST_1") == []
+    assert group_target_count(release_dir, "PLAYLIST_1", 4) == 0
+    assert group_target_count(release_dir, "FILE_1", 4) == 4
+
+
+def test_delete_extra_disc_screenshot_records_the_group_count(release_dir):
+    _register_images(release_dir, ["main.png"])
+    extras = _register_images(release_dir, ["one.png", "two.png"], "FILE_1")
+    target = next(item for item in list_screenshots(release_dir, {}) if item.path == extras[0])
+
+    delete_screenshot(release_dir, {"is_disc": "DVD"}, target.id)
+
+    assert group_target_count(release_dir, "FILE_1", 4) == 1
 
 
 def test_list_screenshots_only_includes_registered_frames_with_stable_ids(release_dir):
@@ -103,6 +118,36 @@ def test_list_screenshots_includes_registered_webp_contact_sheets(release_dir):
     items = list_screenshots(release_dir, {"category": "XXX"})
 
     assert [item.path for item in items] == [webp]
+
+
+def test_replacing_a_contact_sheet_renders_a_new_sheet_of_its_video(release_dir, monkeypatch):
+    video = release_dir.parent.parent / "Studio.Scene.2.mp4"
+    video.write_bytes(b"video")
+    details = {"kind": "xxx_contact_sheet", "source": str(video), "settings": {"rows": 1, "columns": 2, "animated": True, "animation_seconds": 5.0}}
+    sheet_path = release_dir / "screenshots" / "sheet.webp"
+    sheet_path.write_bytes(b"old sheet")
+    (sheet,) = register(release_dir.parent.parent, release_dir.name, [sheet_path], "main", details={str(sheet_path): details})
+    calls = []
+
+    async def fake_regenerate(base_dir, folder_id, path, _meta):
+        calls.append(path)
+        path.write_bytes(b"new sheet")
+        return path
+
+    async def fail_frame_capture(*_args, **_kwargs):
+        raise AssertionError("a contact sheet must not become a single frame")
+
+    monkeypatch.setattr("src.screenshot_review.regenerate_xxx_contact_sheet", fake_regenerate)
+    monkeypatch.setattr("src.screenshot_review._capture_fresh_frame", fail_frame_capture)
+    item = next(item for item in list_screenshots(release_dir, {}) if item.path == sheet)
+    meta_data = {"category": "XXX", "base_dir": str(release_dir.parent.parent), "uuid": release_dir.name, "filelist": [str(video)]}
+
+    replaced = asyncio.run(replace_screenshot(release_dir, meta_data, item.id))
+
+    assert calls == [sheet]
+    assert replaced.path == sheet
+    assert sheet.read_bytes() == b"new sheet"
+    assert image_version(release_dir, item.id, 0) == 1
 
 
 def test_list_screenshots_uses_manifest_order_for_jpeg_and_webp_frames(release_dir):
@@ -330,3 +375,157 @@ def test_apply_staged_remote_uploads_preserves_later_review_changes(tmp_path: Pa
     apply_staged_remote_uploads(tmp_path, image_list, [{"img_url": "https://new.example/one.jpg", "raw_url": "https://new.example/one.jpg"}], pending)
 
     assert staged_remote_uploads(tmp_path, image_list) == [(1, second)]
+
+
+def _hosted(*names):
+    return [{"img_url": f"https://images.example/{name}-thumb.jpg", "raw_url": f"https://images.example/{name}.jpg"} for name in names]
+
+
+@pytest.mark.parametrize(("allow_empty", "expected"), [(False, 6), (True, 0)])
+def test_deleting_every_main_frame_falls_back_to_configured_target(release_dir, allow_empty, expected):
+    path = _register_images(release_dir, ["only.png"])[0]
+    item = next(item for item in list_screenshots(release_dir, {}) if item.path == path)
+
+    delete_screenshot(release_dir, {}, item.id)
+
+    assert target_count(release_dir, 6, allow_empty=allow_empty) == expected
+
+
+def test_discarding_remote_images_keeps_ids_stable_in_any_order(tmp_path: Path) -> None:
+    meta_data = {"image_list": _hosted("one", "two", "three", "four")}
+
+    delete_screenshot(tmp_path, meta_data, "remote-2")
+    remaining = delete_screenshot(tmp_path, meta_data, "remote-0")
+
+    assert [(item.id, item.remote_image["raw_url"]) for item in remaining] == [
+        ("remote-1", "https://images.example/two.jpg"),
+        ("remote-3", "https://images.example/four.jpg"),
+    ]
+    with pytest.raises(FileNotFoundError):
+        delete_screenshot(tmp_path, meta_data, "remote-9")
+
+
+@pytest.mark.parametrize("legacy_review", [False, True])
+def test_discarded_hosted_disc_image_is_hidden_from_local_review(release_dir, legacy_review) -> None:
+    old_capture, kept_capture = _register_images(release_dir, ["old.png", "kept.png"])
+    hosted = _hosted("old", "kept")
+    hosted[0]["source_file"] = old_capture.name
+    hosted[1]["source_file"] = kept_capture.name
+    meta_data = {"is_disc": "BDMV", "image_list": hosted}
+    stale_id = next(item.id for item in list_review_items(release_dir, meta_data) if item.path == old_capture)
+
+    if legacy_review:
+        (release_dir / "screenshot_review.json").write_text(json.dumps({"discarded_remote_urls": [hosted[0]["raw_url"]]}), encoding="utf-8")
+    else:
+        delete_screenshot(release_dir, meta_data, "remote-0")
+    fresh_capture = _register_images(release_dir, ["fresh.png"])[0]
+
+    assert [item.path for item in list_review_items(release_dir, meta_data) if item.source == "local"] == [kept_capture, fresh_capture]
+    assert old_capture.is_file()
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(replace_screenshot(release_dir, meta_data, stale_id))
+
+
+def test_discarding_replaced_remote_image_drops_pending_replacement(release_dir):
+    replacement = _register_images(release_dir, ["replacement.png"])[0]
+    (release_dir / "screenshot_review.json").write_text(json.dumps({"remote_replacements": {"remote-0": replacement.name}, "generations": {"remote-0": 1}}), encoding="utf-8")
+    meta_data = {"image_list": _hosted("one", "two")}
+
+    remaining = delete_screenshot(release_dir, meta_data, "remote-0")
+
+    assert [(item.id, item.source) for item in remaining] == [("remote-1", "remote")]
+    assert not replacement.exists()
+    assert staged_remote_uploads(release_dir, meta_data["image_list"]) == []
+    review = json.loads((release_dir / "screenshot_review.json").read_text())
+    assert "remote_replacements" not in review
+    assert "generations" not in review
+
+
+def test_discard_remote_images_remaps_replacements_onto_kept_images(tmp_path: Path) -> None:
+    screenshots = tmp_path / "screenshots"
+    screenshots.mkdir()
+    replacement = screenshots / "review-remote-2.png"
+    addition = screenshots / "review-remote-add-0.png"
+    replacement.write_bytes(b"png")
+    addition.write_bytes(b"png")
+    (tmp_path / "screenshot_review.json").write_text(
+        json.dumps({"remote_replacements": {"remote-2": replacement.name}, "remote_additions": [{"id": "remote-add-0", "file": addition.name}]}),
+        encoding="utf-8",
+    )
+    image_list = _hosted("one", "two", "three")
+    delete_screenshot(tmp_path, {"image_list": image_list}, "remote-0")
+
+    kept, pending = discard_remote_images(tmp_path, image_list)
+
+    assert [image["raw_url"] for image in kept] == ["https://images.example/two.jpg", "https://images.example/three.jpg"]
+    assert pending == [(1, replacement), (None, addition)]
+    # Reloading the original list on a later run prunes the same image again.
+    assert discard_remote_images(tmp_path, image_list) == (kept, pending)
+
+    final = apply_staged_remote_uploads(tmp_path, kept, _hosted("new-three", "new-addition"), pending)
+
+    assert [image["raw_url"] for image in final] == [
+        "https://images.example/two.jpg",
+        "https://images.example/new-three.jpg",
+        "https://images.example/new-addition.jpg",
+    ]
+    assert discard_remote_images(tmp_path, final) == (final, [])
+
+
+@pytest.mark.parametrize("action", ["add", "replace"])
+def test_bdmv_frames_staged_for_hosted_images_stay_out_of_main_upload(tmp_path: Path, monkeypatch, action) -> None:
+    release_id = "release"
+    release_dir = tmp_path / "tmp" / release_id
+    (release_dir / "screenshots").mkdir(parents=True)
+    meta_data = {"base_dir": str(tmp_path), "uuid": release_id, "is_disc": "BDMV", "bdinfo": {}, "image_list": _hosted("one", "two")}
+
+    async def capture_stub(_meta, prefix, _bdinfo, folder_id, base_dir, *_args):
+        path = Path(base_dir) / "tmp" / folder_id / "screenshots" / f"{prefix}-0.png"
+        path.write_bytes(b"new")
+        return register(base_dir, folder_id, [path], _args[-1])
+
+    monkeypatch.setattr("src.screenshot_review.disc_screenshots", capture_stub)
+    if action == "add":
+        staged = asyncio.run(add_screenshot(release_dir, meta_data))
+    else:
+        staged = asyncio.run(replace_screenshot(release_dir, meta_data, "remote-0"))
+    delete_screenshot(release_dir, meta_data, "remote-1")
+
+    # Only the review upload hosts the staged frame, so the main upload cannot host it twice.
+    assert manifest_files(tmp_path, release_id, "main") == []
+    _kept, pending = discard_remote_images(release_dir, meta_data["image_list"])
+    assert [path for _index, path in pending] == [staged.path]
+
+
+@pytest.mark.parametrize(("reviewed", "expected_total"), [(None, 2), (3, 3), (1, 1)])
+def test_description_hosts_the_reviewed_extra_disc_frames(release_dir, reviewed, expected_total):
+    from src.get_desc import DescriptionBuilder
+
+    _register_images(release_dir, ["one.png", "two.png", "three.png"], "FILE_1")
+    if reviewed is not None:
+        (release_dir / "screenshot_review.json").write_text(json.dumps({"group_targets": {"FILE_1": reviewed}}), encoding="utf-8")
+    disc = {"type": "DVD", "name": "FICTIONAL_SHOW_D0", "vob": "/media/D0/VTS_01_1.VOB", "ifo": "/media/D0/VTS_01_0.IFO", "vob_mi": "General", "ifo_mi": "General"}
+    meta = Meta(
+        base_dir=str(release_dir.parent.parent),
+        uuid=release_dir.name,
+        category="TV",
+        screens=1,
+        image_list=[{"web_url": "https://example.com/main", "raw_url": "https://example.com/main.png"}],
+        discs=[disc, {**disc, "name": "FICTIONAL_SHOW_D1"}],
+    )
+    builder = DescriptionBuilder("BLUTOPIA", {"DEFAULT": {"multiScreens": 2}, "TRACKERS": {"BLUTOPIA": {}}})
+    totals: list[int] = []
+
+    async def upload_screens(_meta, _screens, _host, _index, total_screens, images, _return_dict, **_kwargs):
+        totals.append(total_screens)
+        return [{"img_url": f"https://example.com/{n}.png", "raw_url": f"https://example.com/{n}.png", "web_url": f"https://example.com/{n}"} for n in range(min(total_screens, len(images)))], 0
+
+    async def save_image_links(*_args, **_kwargs):
+        return None
+
+    builder.uploadscreens_manager.upload_screens = upload_screens
+    builder.common.save_image_links = save_image_links
+
+    asyncio.run(builder._handle_discs_and_screenshots(meta, [], meta.image_list, 2))
+
+    assert totals == [expected_total]

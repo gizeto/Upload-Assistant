@@ -19,6 +19,8 @@ config: dict[str, Any] = {
         # Minutes a WebUI upload may wait at an unanswered prompt with no browser connected before it is killed.
         # Set to 0 to wait indefinitely.
         "webui_unattended_prompt_timeout": 60,
+        # Set to True to show the Debug section in the WebUI: developer tools such as the release name check.
+        "webui_debug_tools": False,
         # Set to True to apply argument overrides from data/templates/user-args.json.
         "user_overrides": False,
         # Apply --personalrelease when the detected release group matches any tag (case-insensitive).
@@ -70,6 +72,11 @@ config: dict[str, Any] = {
         # Obtain them from the Twitch Developer Console: https://dev.twitch.tv/console.
         "twitch_client_id": "",
         "twitch_client_secret": "",
+        # ThePornDB API token for XXX metadata (title, studio, performers, tags, synopsis, cover and banner).
+        # Leave blank to disable. Sign up at https://theporndb.net/register, then create an API token in your account.
+        "tpdb_api_key": "",
+        # BLVCKOUT read API key for XXX movie metadata. Leave blank to disable.
+        "blvckout_api_key": "",
         # MyAnonamouse (MAM) API key or session cookie (mam_id). Leave blank to disable.
         # Find it under Preferences > Security > View IP locked session cookie.
         "mam_api_key": "",
@@ -123,6 +130,14 @@ config: dict[str, Any] = {
         # names, paths, external IDs, URLs, or credentials are stored. Opt in by
         # changing this setting to True.
         "stats_enabled": False,
+        # --- UPLOAD HISTORY ---
+        # Keep a local history of processed releases for the History Web UI page:
+        # release names, paths, external IDs, tracker results with links, and
+        # request matches. Debug runs are not recorded. Set to False to stop
+        # recording; entries already stored are kept until you clear them.
+        "history_enabled": True,
+        # Delete history entries older than this many days. 0 keeps them forever.
+        "history_retention_days": 0,
         # --- METADATA CACHING ---
         # Public metadata cache
         # Cache responses from sites such as TMDB and IMDb for reuse in future runs, reducing API requests.
@@ -170,6 +185,9 @@ config: dict[str, Any] = {
             "gazellegames": {"enabled": True, "ttl_hours": 24},
             # Music release metadata; it also uses 30 days because it changes rarely.
             "musicbrainz": {"enabled": True, "ttl_hours": 720},
+            # XXX scene and movie metadata from ThePornDB and BLVCKOUT.
+            "tpdb": {"enabled": True, "ttl_hours": 168},
+            "blvckout": {"enabled": True, "ttl_hours": 168},
             "discogs": {"enabled": True, "ttl_hours": 720},
         },
         # Tracker-ID metadata cache
@@ -195,6 +213,13 @@ config: dict[str, Any] = {
         # lookups are bounded and read-only; this token raises Discogs API
         # limits but is never written to release metadata or logs.
         "music_discogs_token": "",
+        # --- XXX METADATA ---
+        # Look up XXX releases on ThePornDB and BLVCKOUT (needs tpdb_api_key or blvckout_api_key).
+        # A result is used without asking only when it clearly is the release; otherwise you choose.
+        "xxx_metadata_lookup": True,
+        # Name a release whose filename is not scene-style (such as "clip_0123.mp4") from its match:
+        # Studio.YY.MM.DD.Performer.Title.XXX.1080p.MP4. Scene-style names are always kept.
+        "xxx_generate_names": True,
         # --- TRACKER SEARCH AND IMPORT ---
         # Skip automatic searches for matching torrents in configured clients.
         # When False, Upload Assistant reuses matching hashes and searches supported trackers.
@@ -229,7 +254,7 @@ config: dict[str, Any] = {
         "prowlarr_api_key": "",
         # --- IMAGE HOSTING ---
         # Order of image hosts, with the primary host first and backups after it.
-        # Available image hosts: catbox, dalexni, imgbb, imgbox, lensdump, lostimg, midnightscene, onlyimage, passtheimage, pixhost, ptscreens, seedpool_cdn, sharex, thrimg, utppm, zipline
+        # Available image hosts: catbox, dalexni, freeimage, imgbb, imgbox, lensdump, lostimg, luminapix, midnightscene, onlyimage, passtheimage, pixhost, ptscreens, seedpool_cdn, sharex, thrimg, utppm, zipline
         "img_host_1": "",
         "img_host_2": "",
         "img_host_3": "",
@@ -250,9 +275,14 @@ config: dict[str, Any] = {
         # Optional Catbox userhash. Leave blank for anonymous uploads.
         "catbox_userhash": "",
         "dalexni_api": "",
+        # freeimage.host API key from your own account (https://freeimage.host/api).
+        # Uploads are public and freeimage.host does not guarantee they stay online.
+        "freeimage_api": "",
         "imgbb_api": "",
         "lensdump_api": "",
         "lostimg_api": "",
+        # LuminaPix (luminapix.eu) API key, the only image host Kufirc accepts.
+        "luminapix_api": "",
         "onlyimage_api": "",
         "passtheima_ge_api": "",
         "ptscreens_api": "",
@@ -381,6 +411,10 @@ config: dict[str, Any] = {
         # Set to 0 to use only the original description and images for later items.
         # PassThePopcorn always uses at least 2 images per item, regardless of this value.
         "multiScreens": "2",
+        # When multiScreens is 0, set to True to still list each later episode or file
+        # with its MediaInfo, so only the first one gets screenshots.
+        # charLimit, fileLimit and processLimit still apply.
+        "pack_mediainfo": False,
         # The following pack settings do not affect PassThePopcorn, which uses a fixed format.
         # Screenshot thumbnail width for pack descriptions. Default: 300.
         "pack_thumb_size": "300",
@@ -514,6 +548,10 @@ config: dict[str, Any] = {
         "qbit_bandwidth_control_after_usenet": False,
         "qbit_bandwidth_threshold": 0,
         "qbit_bandwidth_time": 0,
+        # Minimum time between uploads when processing several releases in one run, such as a --queue.
+        # Use seconds or a value such as "90s", "30m" or "1h30m". 0 disables it. --upload-interval overrides it.
+        # The next release is prepared during the wait, and each tracker repeats its duplicate check before uploading.
+        "upload_interval": 0,
         # Number of retry attempts after network or server errors, such as HTTP 500 responses or timeouts.
         # Can be overridden per tracker by adding the same setting to its configuration.
         "max_retries": 3,
@@ -545,6 +583,32 @@ config: dict[str, Any] = {
         # Maximum time, in seconds, allowed for each subprocess post-upload script.
         # Invalid or zero values use 30 seconds. A failed hook never changes the upload result.
         "post_upload_hook_timeout": 30,
+        # --- NOTIFICATIONS ---
+        # Set to True to send alerts to the services configured below. No script is needed.
+        # Alerts are sent in the background with a short timeout; a failed alert never affects the upload.
+        # See: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/notifications.md
+        "notifications_enabled": False,
+        # Which events to send. Remove any you do not want:
+        #   "upload_success"    - a tracker accepted the upload (not sent in --debug runs)
+        #   "upload_failed"     - a tracker upload failed, with a short reason
+        #   "dupes_found"       - a tracker was skipped because possible duplicates were found
+        #   "waiting_for_input" - a WebUI or --unattended --unattended-confirm run is waiting for confirmation
+        "notification_events": ["upload_success", "upload_failed", "dupes_found", "waiting_for_input"],
+        # Maximum time, in seconds, for each alert request. Invalid or zero values use 10 seconds; the maximum is 30.
+        "notification_timeout": 10,
+        # Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
+        "notify_discord_webhook_url": "",
+        # Telegram: create a bot with @BotFather for the token, then use your user, group or channel chat ID.
+        "notify_telegram_bot_token": "",
+        "notify_telegram_chat_id": "",
+        # ntfy: the server URL and topic to publish to. Topics on the public server can be read by anyone who knows them,
+        # so pick a hard-to-guess topic. The access token is only needed for protected topics or self-hosted servers.
+        "notify_ntfy_server": "https://ntfy.sh",
+        "notify_ntfy_topic": "",
+        "notify_ntfy_token": "",
+        # Pushover: your user key from the Pushover dashboard and the API token of an application you created there.
+        "notify_pushover_user_key": "",
+        "notify_pushover_app_token": "",
     },
     # these are used for DB links on ALPHARATIO
     "IMAGES": {
@@ -559,13 +623,13 @@ config: dict[str, Any] = {
         # Note: Description layout settings (like screenshot grids, logos, etc.) can be overridden per-tracker.
         # See: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/description-builder.md
         # Available trackers:
-        #   1PTBA, AITHER, ALPHARATIO, ANTHELION, ASIANCINEMA, AVISTAZ, BEYONDHD, BITHDTV, BITPORN, BJSHARE, BLUTOPIA,
+        #   1PTBA, AITHER, ALPHARATIO, AMIGOSSHARE, ANTHELION, ASIANCINEMA, AVISTAZ, BEYONDHD, BITHDTV, BITPORN, BJSHARE, BLUTOPIA,
         #   BRASILTRACKER, BROADCASTHENET, CAPYBARABR, CATHODERAYTUBE, CINEMATIK, CINEMAZ, CURUPIRA, CZTEAM, DARKPEERS, DESITORRENTS,
-        #   DIGITALCORE, DIRTYBYTES, DREADVAULT, DRUNKENSLUG, EMUWAREZ, EXOTICAZ, FILELIST, FLOOD, FUNFILE, GREATPOSTERWALL, HAWKEUNO, HDBITS, HDSPACE, HDTORRENTS, HOMIEHELPDESK,
-        #   IMMORTALSEED, INFINITYHD, IPTORRENTS, ITATORRENTS, LAJIDUI, LASTDIGITALUNDERGROUND, LATTEAM, LEMONHD, LOCADORA, LONGPT, LST,
-        #   LUMINARR, MAKINGOFF, MIDNIGHTSCENE, MTEAM, NEBULANCE, NORDICQUALITY, NZBGEEK, NZBNEST, OLDTOONSWORLD, ONLYENCODES, ORPHEUS, PASSTHEPOPCORN,
+        #   DIGITALCORE, DIRTYBYTES, DREADVAULT, DRUNKENSLUG, EMUWAREZ, EXOTICAZ, FILEIPLAY, FILELIST, FLOOD, FUNFILE, GREATPOSTERWALL, HAPPYFAPPY, HAWKEUNO, HDBITS, HDSPACE, HDTORRENTS, HOMIEHELPDESK,
+        #   IMMORTALSEED, INFINITYHD, IPTORRENTS, ITATORRENTS, KUFIRC, LAJIDUI, LASTDIGITALUNDERGROUND, LATTEAM, LEMONHD, LOCADORA, LONGPT, LST,
+        #   LUMINARR, MAKINGOFF, MIDNIGHTSCENE, MTEAM, NEBULANCE, NIGHTBLOOM, NORDICQUALITY, NZBGEEK, NZBNEST, OLDTOONSWORLD, ONLYENCODES, ORPHEUS, PASSTHEPOPCORN,
         #   PEERGARDEN, POLISHTORRENT, PORTUGAS, PRIVATEHD, PTCAFE, PTERCLUB, PTFANS, PTGTK, PTSKIT, PTZONE, QINGWA, RACING4EVERYONE, RAILGUNPT,
-        #   RASTASTUGAN, REELFLIX, RETROFLIX, RETROMOVIESCLUB, ROCKETHD, SAMARITANO, SEEDPOOL, SHAREISLAND, SKIPTHECOMMERCIALS, SPEEDAPP,
+        #   RASTASTUGAN, REELFLIX, RETROFLIX, RETROMOVIESCLUB, ROCKETHD, SAMARITANO, SEEDCORE, SEEDPOOL, SHADOW, SHAREISLAND, SIMURG, SKIPTHECOMMERCIALS, SPEEDAPP,
         #   SUIO, SWARMAZON, THELEACHZONE, THEOLDSCHOOL, TORRENTEROS, TORRENTHAVEN, TORRENTHR, TORRENTLEECH, TOTHEGLORY, TVCHAOSUK, ULCX, UTOPIA,
         #   VULTU, XINGYUNGEPT, YUSCENE, ZENITH, ZMPT
         # This list is validated against the tracker blocks below by the test suite.
@@ -665,6 +729,21 @@ config: dict[str, Any] = {
             "username": "",
             "password": "",
             "announce_url": "",
+            "inject_delay": 0,
+        },
+        "AMIGOSSHARE": {
+            "cli_alias": "ASC",
+            # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
+            "link_dir_name": "",
+            # Generate your API key at Configurações > Integrações, with the search, download and upload permissions.
+            "api_key": "",
+            # The torrent is downloaded from the site after the upload; the announce URL (with your passkey) is
+            # used for the private torrent that is sent, and is seeded if that download fails.
+            "announce_url": "",
+            "anon": True,
+            # If True, the script performs a basic rules compliance check (e.g., file types, REMUX dubbing, AV1 encodes).
+            # This does not cover all tracker rules. Set to False to disable.
+            "check_for_rules": True,
             "inject_delay": 0,
         },
         "ANTHELION": {
@@ -965,6 +1044,8 @@ config: dict[str, Any] = {
             "link_dir_name": "",
             "use_for_search": False,
             "api_key": "",
+            # Optional. When set, replaces the announce URL in the torrent downloaded from BTN
+            # after upload (e.g. https://landof.tv/<passkey>/announce). Leave empty to keep BTN's.
             "announce_url": "",
             # Optional override for BTN's JSON-RPC endpoint.
             "api_url": "https://api.broadcasthe.net/",
@@ -1353,6 +1434,19 @@ config: dict[str, Any] = {
             "custom_signature": "",
             "inject_delay": 0,
         },
+        "FILEIPLAY": {
+            "cli_alias": "FIP",
+            # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
+            "link_dir_name": "",
+            # Personal token from https://fileiplay.org/settings/api with the torrents:upload and torrents:read scopes
+            "api_key": "",
+            # Integration API key from https://fileiplay.org/integrations (Show API key), used for duplicate searches
+            # and to download the published .torrent, which carries your passkey.
+            "torznab_api_key": "",
+            "anon": True,
+            # The TMDB logo is left out of FileIPlay descriptions unless this is set to True here.
+            "add_logo": False,
+        },
         "FILELIST": {
             "cli_alias": "FL",
             # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
@@ -1369,7 +1463,7 @@ config: dict[str, Any] = {
             "link_dir_name": "",
             "api_key": "",
             "announce_url": "https://flood.st/announce/Custom_Announce_URL",
-            "anon": False,
+            "anon": True,
         },
         "FUNFILE": {
             "cli_alias": "FF",
@@ -1437,6 +1531,15 @@ config: dict[str, Any] = {
             "bluray_image_size": "",
             "add_audio_spectrogram": True,
             "inject_delay": 0,
+        },
+        "HAPPYFAPPY": {
+            "cli_alias": "HF",
+            # Cookies required (export from https://www.happyfappy.net/ to data/cookies/HAPPYFAPPY.txt).
+            # See: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/example-config.md#how-to-export-cookies
+            # Your personal announce URL is shown at https://www.happyfappy.net/upload.php
+            # Images must be on pixhost, imgbox or imagebam; set one of them as an img_host_N.
+            "announce_url": "",
+            "anon": True,
         },
         "HAWKEUNO": {
             "cli_alias": "HUNO",
@@ -1757,6 +1860,15 @@ config: dict[str, Any] = {
             "bluray_image_size": "",
             "add_audio_spectrogram": True,
             "inject_delay": 0,
+        },
+        "KUFIRC": {
+            "cli_alias": "KUF",
+            # Cookies required (export from https://kufirc.com/ to data/cookies/KUFIRC.txt).
+            # See: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/example-config.md#how-to-export-cookies
+            # Your personal announce URL is shown at https://kufirc.com/upload.php
+            # Kufirc only accepts images on luminapix.eu: set "luminapix" as an img_host_N and fill in "luminapix_api".
+            "announce_url": "",
+            "anon": True,
         },
         "LAJIDUI": {
             "cli_alias": "LAJIDUI",
@@ -2160,6 +2272,16 @@ config: dict[str, Any] = {
             "api_key": "",
             "announce_url": "",
             "inject_delay": 0,
+        },
+        "NIGHTBLOOM": {
+            "cli_alias": "NIG",
+            # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
+            "link_dir_name": "",
+            # "use_for_search": False, set to True if using this tracker for automatic ID searching or description parsing
+            "use_for_search": False,
+            "api_key": "",
+            "announce_url": "",
+            "anon": False,
         },
         "NORDICQUALITY": {
             "cli_alias": "NQ",
@@ -2844,9 +2966,10 @@ config: dict[str, Any] = {
             "cli_alias": "RTF",
             # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
             "link_dir_name": "",
+            # Used to log in for a new API token when the saved one is missing or expired
             "username": "",
             "password": "",
-            # get_it_by_running_/api/ login command from https://retroflix.club/api/doc
+            # Optional: a token from the /api/login command at https://retroflix.club/api/doc
             "api_key": "",
             "announce_url": "",
             "anon": True,
@@ -2923,7 +3046,7 @@ config: dict[str, Any] = {
             # "use_for_search": False, set to True if you want to use RocketHD for automatic ID searching or description parsing
             "use_for_search": False,
             "api_key": "",
-            "anon": False,
+            "anon": True,
             # Use German title instead of English title, if available
             "use_german_title": False,
         },
@@ -2974,6 +3097,43 @@ config: dict[str, Any] = {
             "add_audio_spectrogram": True,
             "inject_delay": 0,
         },
+        "SEEDCORE": {
+            "cli_alias": "SC",
+            # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
+            "link_dir_name": "",
+            # "use_for_search": False, set to True if using this tracker for automatic ID searching or description parsing
+            "use_for_search": False,
+            "api_key": "",
+            "announce_url": "",
+            "anon": False,
+            # Send uploads to the moderation queue for staff review
+            "modq": False,
+            # Use SeedCore's own description layout. Set to False for the usual description and the settings below
+            "standard_description": True,
+            # The configurations below override the DEFAULT configuration when standard_description is False
+            "add_logo": True,
+            "logo_size": "",
+            "thumbnail_size": "",
+            "screens_per_row": "",
+            "episode_overview": True,
+            "tonemapped_header": "[note]Screenshots have been adapted for SDR viewing, for reference only.[/note]",
+            "multiScreens": "",
+            "pack_thumb_size": "",
+            "charLimit": "",
+            "fileLimit": "",
+            "processLimit": "",
+            "custom_description_header": "",
+            "screenshot_header": "[h2]Screenshots[/h2]",
+            "disc_menu_header": "[h2]Disc Menu Screenshots[/h2]",
+            "audio_spectrogram_header": "[h2]Audio Spectrogram[/h2]",
+            "dynamic_hdr_plot_header": "[h2]Dynamic HDR Metadata[/h2]",
+            "custom_signature": "",
+            "add_bluray_link": True,
+            "use_bluray_images": True,
+            "bluray_image_size": "",
+            "add_audio_spectrogram": True,
+            "inject_delay": 0,
+        },
         "SEEDPOOL": {
             "cli_alias": "SP",
             # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
@@ -3015,6 +3175,46 @@ config: dict[str, Any] = {
             "use_bluray_images": True,
             "bluray_image_size": "",
             "add_audio_spectrogram": True,
+            "inject_delay": 0,
+        },
+        "SHADOW": {
+            "cli_alias": "SHD",
+            # "use_for_search": False, set to True if using this tracker for automatic ID searching or description parsing
+            "api_key": "",
+            "anon": True,
+            "use_for_search": False,
+            # For authorized users only. Do not change this unless you know what you are doing
+            # Upload as featured
+            "featured": False,
+            # For authorized users only. Do not change this unless you know what you are doing
+            # Upload with double upload credit
+            "doubleup": False,
+            # For authorized users only. Do not change this unless you know what you are doing
+            # Upload as sticky/pinned
+            "sticky": False,
+            # The configurations below override the DEFAULT configuration
+            "add_logo": True,
+            "logo_size": "",
+            "thumbnail_size": "",
+            "screens_per_row": "",
+            "episode_overview": True,
+            "tonemapped_header": "[center]Screenshots have been adapted for SDR viewing, for reference only.[/center]",
+            "multiScreens": "",
+            "pack_thumb_size": "",
+            "charLimit": "",
+            "fileLimit": "",
+            "processLimit": "",
+            "custom_description_header": "",
+            "screenshot_header": "[h2]Screenshots[/h2]",
+            "disc_menu_header": "[h2]Disc Menu Screenshots[/h2]",
+            "audio_spectrogram_header": "[h2]Audio Spectrogram[/h2]",
+            "dynamic_hdr_plot_header": "[h2]Dynamic HDR Metadata[/h2]",
+            "custom_signature": "",
+            "add_bluray_link": True,
+            "use_bluray_images": True,
+            "bluray_image_size": "",
+            "add_audio_spectrogram": False,
+            "add_dynamic_hdr_plot": False,
             "inject_delay": 0,
         },
         "SHAREISLAND": {
@@ -3059,6 +3259,15 @@ config: dict[str, Any] = {
             "bluray_image_size": "",
             "add_audio_spectrogram": True,
             "inject_delay": 0,
+        },
+        "SIMURG": {
+            "cli_alias": "SMG",
+            # Instead of using the tracker acronym for folder name when sym/hard linking, you can use a custom name
+            "link_dir_name": "",
+            # Simurg API token: Settings > API > API Keys. Do not commit a real token.
+            "api_key": "",
+            # Obtain from https://simurg.world/upload.php
+            "announce_url": "",
         },
         "SKIPTHECOMMERCIALS": {
             "cli_alias": "STC",
@@ -3308,7 +3517,7 @@ config: dict[str, Any] = {
             "use_for_search": False,
             "api_key": "",
             "announce_url": "",
-            "anon": False,
+            "anon": True,
             # Send uploads to the moderation queue for staff review and approval
             "modq": False,
         },
@@ -3608,6 +3817,7 @@ config: dict[str, Any] = {
             "screens_per_row": "",
             "episode_overview": True,
             "tonemapped_header": "[note]Screenshots have been adapted for SDR viewing, for reference only.[/note]",
+            # Ignored: Zenith does not allow extra screenshots for each episode or disc in packs.
             "multiScreens": "",
             "pack_thumb_size": "",
             "charLimit": "",
@@ -3630,7 +3840,7 @@ config: dict[str, Any] = {
             # Cookies required (export from https://zmpt.cc/ to data/cookies/ZMPT.txt).
             # See: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/example-config.md#how-to-export-cookies
             "announce_url": "",
-            "anon": False,
+            "anon": True,
         },
         "MANUAL": {
             "cli_alias": "MANUAL",
@@ -3698,6 +3908,14 @@ config: dict[str, Any] = {
             # Remote path mapping (docker/etc.) CASE SENSITIVE
             "local_path": [""],
             "remote_path": [""],
+            # For a client that seeds its own copy of your files, such as a seedbox.
+            # Before adding, UA looks in this client for a complete torrent holding the same files (names and sizes)
+            # and seeds the new torrent from that torrent's folder, without path mapping or linking.
+            # "prefer": use that copy when found, otherwise use the path mapping above.
+            # "require": add the torrent to this client only when such a copy is found.
+            # Leave empty to always use the path mapping.
+            # Guide: https://github.com/wastaken7/Upload-Assistant/blob/development/docs/seeding-from-a-second-client.md
+            "match_existing_content": "",
             # Set to False to skip verify certificate for HTTPS connections; for instance, if the connection is using a self-signed certificate.
             # "VERIFY_WEBUI_CERTIFICATE": True,
         },

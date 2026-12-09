@@ -151,6 +151,8 @@ const SHOW_SUBTITLE_TRACKS_KEY = "ua_webui_show_subtitle_tracks";
 const OUTPUT_MODE_KEY = "ua_webui_output_mode";
 const RUN_GUI_RESULTS_COLLAPSED_KEY = "ua_webui_run_gui_results_collapsed";
 const RUN_GUI_COLLAPSED_ITEMS_KEY = "ua_webui_run_gui_collapsed_items";
+const RUN_GUI_COLLAPSED_OPTION_GROUPS_KEY =
+  "ua_webui_run_gui_collapsed_option_groups";
 const REVIEW_PANELS_IN_MODAL_KEY = "ua_webui_review_panels_in_modal";
 const DEFAULT_LEFT_SIDEBAR_WIDTH = 256;
 const DEFAULT_RIGHT_SIDEBAR_WIDTH = 320;
@@ -479,9 +481,9 @@ const getStoredCollapsedSections = () => {
   }
 };
 
-const getStoredCollapsedRunGuiItems = () => {
+const getStoredCollapsedRunGuiItems = (key = RUN_GUI_COLLAPSED_ITEMS_KEY) => {
   try {
-    const stored = JSON.parse(storage.get(RUN_GUI_COLLAPSED_ITEMS_KEY) || "[]");
+    const stored = JSON.parse(storage.get(key) || "[]");
     return Array.isArray(stored)
       ? stored.filter((key) => typeof key === "string")
       : [];
@@ -676,6 +678,7 @@ const argumentSections = [
       { flag: "--tvmaze", placeholder: "ID" },
       { flag: "--mal", placeholder: "ID" },
       { flag: "--douban", placeholder: "ID" },
+      "--no-saved-ids",
       "--no-metadata-cache",
     ],
   },
@@ -881,6 +884,18 @@ const argumentSections = [
       { flag: "--steam", placeholder: "APP_ID_OR_URL" },
       { flag: "--overview", placeholder: "SYNOPSIS" },
       { flag: "--genres", placeholder: "GENRE1,GENRE2" },
+    ],
+  },
+  {
+    id: "xxx",
+    title: "XXX",
+    entries: [
+      { flag: "--tpdb", placeholder: "scenes/ID" },
+      { flag: "--blvckout", placeholder: "ID" },
+      { flag: "--publisher", placeholder: "STUDIO" },
+      { flag: "--cast", placeholder: "NAME1,NAME2" },
+      { flag: "--keywords", placeholder: "TAG1,TAG2" },
+      { flag: "--overview", placeholder: "SYNOPSIS" },
     ],
   },
   {
@@ -1096,6 +1111,7 @@ const argumentViews = [
     icon: "shapes",
     description: "Sports, fan resyncs and adult releases",
     sections: [
+      "xxx",
       ...VIDEO_ARGUMENT_SECTIONS.filter((id) => id !== "analysis"),
       ...COMMON_ARGUMENT_SECTIONS,
     ],
@@ -1398,6 +1414,8 @@ const ChangelogIcon = () => <WebUiIcon name="changelog" />;
 
 const StatsIcon = () => <WebUiIcon name="stats" />;
 
+const HistoryIcon = () => <WebUiIcon name="history" />;
+
 const UploadRailIcon = () => <WebUiIcon name="upload" />;
 
 const LogoutIcon = () => <WebUiIcon name="logout" />;
@@ -1412,6 +1430,10 @@ const WorkspaceSwitcher = ({
     { id: "upload", label: "Upload", href: `${appBase}/` },
     { id: "config", label: "Configuration", href: `${appBase}/config` },
     { id: "stats", label: "Stats", href: `${appBase}/stats` },
+    { id: "history", label: "History", href: `${appBase}/history` },
+    ...(window.UA_DEBUG_TOOLS
+      ? [{ id: "debug", label: "Debug", href: `${appBase}/debug` }]
+      : []),
   ];
 
   return (
@@ -1469,6 +1491,22 @@ const ApplicationRail = ({
       href: `${appBase}/stats`,
       icon: <StatsIcon />,
     },
+    {
+      id: "history",
+      label: "History",
+      href: `${appBase}/history`,
+      icon: <HistoryIcon />,
+    },
+    ...(window.UA_DEBUG_TOOLS
+      ? [
+          {
+            id: "debug",
+            label: "Debug",
+            href: `${appBase}/debug`,
+            icon: <WebUiIcon name="debug" />,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -2938,10 +2976,20 @@ function AudionutsUAGUI() {
   const [runGuiResultsCollapsed, setRunGuiResultsCollapsed] = useState(
     () => storage.get(RUN_GUI_RESULTS_COLLAPSED_KEY) === "true",
   );
+  // Why the last "Retry" in Results was refused, and for which session.
+  const [runGuiRetryError, setRunGuiRetryError] = useState(null);
   // Queue items folded in Results, as "sessionId:index", so they survive reloads.
   const [collapsedRunGuiItems, setCollapsedRunGuiItems] = useState(
     () => new Set(getStoredCollapsedRunGuiItems()),
   );
+  // Option groups on the confirm screen ("media", "upload") the user folded.
+  const [collapsedRunGuiOptionGroups, setCollapsedRunGuiOptionGroups] =
+    useState(
+      () =>
+        new Set(
+          getStoredCollapsedRunGuiItems(RUN_GUI_COLLAPSED_OPTION_GROUPS_KEY),
+        ),
+    );
   // Mirrors the active tab's runtime.gui; background tabs update only their runtime.
   const [runGui, setRunGui] = useState(initialRunGuiState);
   const [executionScreenshots, setExecutionScreenshots] = useState(
@@ -2962,6 +3010,8 @@ function AudionutsUAGUI() {
   const descriptionVersionRef = useRef(
     screenshotMode?.description.version || 0,
   );
+  // Media id of the item the description draft state belongs to; a queue moves on without a new session.
+  const descriptionMediaRef = useRef(null);
   const descriptionEditorRef = useRef(null);
   const [descriptionAction, setDescriptionAction] = useState("");
   const [canAddExecutionScreenshot, setCanAddExecutionScreenshot] = useState(
@@ -3119,6 +3169,13 @@ function AudionutsUAGUI() {
       JSON.stringify(Array.from(collapsedRunGuiItems)),
     );
   }, [collapsedRunGuiItems]);
+
+  useEffect(() => {
+    storage.set(
+      RUN_GUI_COLLAPSED_OPTION_GROUPS_KEY,
+      JSON.stringify(Array.from(collapsedRunGuiOptionGroups)),
+    );
+  }, [collapsedRunGuiOptionGroups]);
 
   // A new question opens at the top of the GUI panel, so its Yes/No buttons
   // are always in the same place even if the panel was scrolled down.
@@ -3325,6 +3382,10 @@ function AudionutsUAGUI() {
   const [activePanel, setActivePanel] = useState("main"); // 'main' | 'files' | 'args'
 
   // File Browser search states
+  const [fileBrowserFolderOnly, setFileBrowserFolderOnly] = useState(false);
+  const [fileBrowserFolder, setFileBrowserFolder] = useState("");
+  const fileBrowserFolderOnlyRef = useRef(false);
+  const fileBrowserFolderRef = useRef("");
   const [fileBrowserSearch, setFileBrowserSearch] = useState("");
   const [fileBrowserSearchResults, setFileBrowserSearchResults] =
     useState(null);
@@ -3380,6 +3441,9 @@ function AudionutsUAGUI() {
   const isSendingInputRef = useRef(false);
   const activeTabIdRef = useRef("tab-1");
   const uploadTabCounterRef = useRef(1);
+  // Saved drafts that did not fit in the tab limit when the page loaded; kept
+  // in storage so a later load restores them once tabs are free.
+  const unrestoredDraftsRef = useRef([]);
   const tabRuntimeRef = useRef(null);
   if (tabRuntimeRef.current === null) {
     const firstTab = createUploadTabRuntime();
@@ -4401,6 +4465,7 @@ function AudionutsUAGUI() {
       setDescriptionDraft("");
       setDescriptionView("edit");
       descriptionVersionRef.current = 0;
+      descriptionMediaRef.current = null;
       setDescriptionVersion(0);
       setDescriptionDirty(false);
       setCanAddExecutionScreenshot(false);
@@ -4451,6 +4516,18 @@ function AudionutsUAGUI() {
         const data = await response.json();
         if (!cancelled && data && data.success && data.media) {
           setExecutionPreview(data.media);
+          if (data.media.media_id !== descriptionMediaRef.current) {
+            // A new queue item: forget the previous item's draft and version,
+            // otherwise its higher version would reject this item's draft and
+            // the Description panel would keep showing the old text.
+            descriptionMediaRef.current = data.media.media_id;
+            descriptionVersionRef.current = 0;
+            descriptionDirtyRef.current = false;
+            setDescriptionVersion(0);
+            setDescriptionDraft("");
+            setDescriptionDirty(false);
+            setExecutionDescription(null);
+          }
           if (Array.isArray(data.media.progress)) {
             setProgressItems((prev) =>
               mergeProgressItemsById(prev, data.media.progress),
@@ -4481,9 +4558,12 @@ function AudionutsUAGUI() {
           const polledVersion = Number.isInteger(descriptionData?.version)
             ? descriptionData.version
             : null;
+          // The queue can advance between the preview and description
+          // requests; keep the draft bound to the item the editor shows.
           if (
             !cancelled &&
             descriptionData?.success &&
+            descriptionData.media_id === descriptionMediaRef.current &&
             polledVersion !== null &&
             polledVersion >= descriptionVersionRef.current
           ) {
@@ -5233,7 +5313,10 @@ function AudionutsUAGUI() {
 
   /** Paths in the order the file browser displays them. */
   const getVisiblePaths = () => {
-    if (fileBrowserSearch) {
+    if (
+      fileBrowserSearch &&
+      (fileBrowserSearchLoading || fileBrowserSearchResults)
+    ) {
       if (!fileBrowserSearchResults || !fileBrowserSearchResults.items)
         return [];
       return sortItems(fileBrowserSearchResults.items).map((item) => item.path);
@@ -5884,11 +5967,39 @@ function AudionutsUAGUI() {
     return pathEditor;
   };
 
+  const invalidateFileBrowserSearch = () => {
+    ++fileBrowserSearchId.current;
+    clearTimeout(fileBrowserSearchTimer.current);
+    fileBrowserSearchCompletion.current?.();
+    fileBrowserSearchCompletion.current = null;
+    fileBrowserSearchQuery.current = "";
+    setFileBrowserSearchResults(null);
+    setFileBrowserSearchLoading(false);
+  };
+
+  const changeFileBrowserSearchMode = (enabled) => {
+    fileBrowserFolderOnlyRef.current = enabled;
+    setFileBrowserFolderOnly(enabled);
+    invalidateFileBrowserSearch();
+  };
+
+  const setFileBrowserSearchFolder = (path) => {
+    const changed = fileBrowserFolderRef.current !== path;
+    fileBrowserFolderRef.current = path;
+    setFileBrowserFolder(path);
+    // Only a changed scope invalidates results; all-locations searches
+    // do not depend on tree navigation.
+    if (changed && fileBrowserFolderOnlyRef.current)
+      invalidateFileBrowserSearch();
+  };
+
   const collapseFileBrowser = () => {
+    setFileBrowserSearchFolder("");
     setExpandedFolders(new Set());
   };
 
   const toggleFolder = async (path) => {
+    setFileBrowserSearchFolder(path);
     const newExpanded = new Set(expandedFolders);
 
     if (newExpanded.has(path)) {
@@ -5987,6 +6098,15 @@ function AudionutsUAGUI() {
         settle();
         return;
       }
+      const folderOnly = fileBrowserFolderOnlyRef.current;
+      const folder = fileBrowserFolderRef.current;
+      if (folderOnly && !folder) {
+        // The adjacent scope prompt stays visible; keep the tree usable.
+        setFileBrowserSearchResults(null);
+        setFileBrowserSearchLoading(false);
+        settle();
+        return;
+      }
       setFileBrowserSearchLoading(true);
       const onAbort = () => {
         if (fileBrowserSearchId.current === searchId) {
@@ -5998,20 +6118,25 @@ function AudionutsUAGUI() {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       fileBrowserSearchTimer.current = setTimeout(async () => {
-        if (signal?.aborted) {
+        if (signal?.aborted || fileBrowserSearchId.current !== searchId) {
           settle();
           return;
         }
         try {
           const response = await apiFetch(
-            `${API_BASE}/browse_search?q=${encodeURIComponent(searchQuery)}`,
+            `${API_BASE}/browse_search?q=${encodeURIComponent(searchQuery)}${folderOnly ? `&path=${encodeURIComponent(folder)}` : ""}`,
             { signal },
           );
           if (signal?.aborted) return;
+          // Proxies can answer with an HTML error page; never surface a
+          // JSON parse error as the search message.
+          const data = await response.json().catch(() => null);
           if (!response.ok) {
-            throw new Error(`Search request failed (${response.status})`);
+            throw new Error(
+              data?.error || `Search request failed (${response.status})`,
+            );
           }
-          const data = await response.json();
+          if (!data) throw new Error("Search failed. Please try again.");
           if (signal?.aborted) return;
           // Early return if the search has changed since this request
           if (fileBrowserSearchId.current !== searchId) return;
@@ -6029,6 +6154,7 @@ function AudionutsUAGUI() {
           console.error("File browser search failed:", error);
           if (fileBrowserSearchId.current === searchId) {
             setFileBrowserSearchResults({
+              error: error.message || "Search failed. Please try again.",
               items: [],
               query: searchQuery,
               count: 0,
@@ -6068,7 +6194,9 @@ function AudionutsUAGUI() {
         <div
           className={`p-4 text-center ${isDarkMode ? "text-gray-400" : "text-gray-500"}`}
         >
-          <p className="text-sm">No results found</p>
+          <p className="text-sm" role="status">
+            {results.error || "No results found"}
+          </p>
         </div>
       );
     }
@@ -6601,6 +6729,16 @@ function AudionutsUAGUI() {
           tabId,
         );
         outcome.exitCode = data.code;
+      } else if (data.type === "retry") {
+        // A tracker retry continues this session past its earlier exit.
+        applyRunGuiEvent(data, tabId);
+        outcome.exitCode = null;
+        appendSystemMessage("", "info", tabId);
+        appendSystemMessage(
+          `Retrying ${(Array.isArray(data.trackers) ? data.trackers : []).join(", ")}...`,
+          "info",
+          tabId,
+        );
       } else if (data.type === "scheduled") {
         outcome.scheduled = true;
       } else if (data.type === "started") {
@@ -6964,10 +7102,68 @@ function AudionutsUAGUI() {
   };
 
   /**
+   * Upload one item of the tab's finished session again, to the given failed
+   * trackers only. The server reruns it in the same session, reusing the
+   * prepared screenshots, image links and description, and its results
+   * replace the failed rows.
+   */
+  const retryFailedTrackers = async (item, trackers) => {
+    if (screenshotMode || !trackers.length) return;
+    const tabId = activeTabIdRef.current;
+    const runtime = getTabRuntime(tabId);
+    const session = runtime?.sessionRecord;
+    if (!runtime || !session || runtime.run.isExecuting) return;
+    window.uaPromptSound?.unlock();
+    setRunGuiRetryError(null);
+    const controller = new AbortController();
+    runtime.controller = controller;
+    updateTabRun(tabId, { isExecuting: true, sessionId: session });
+    const reportError = (message) => {
+      setRunGuiRetryError({ session, message });
+      appendSystemMessage(`Error: ${message}`, "error", tabId);
+    };
+    try {
+      const response = await apiFetch(`${API_BASE}/session_retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: session, item, trackers }),
+        signal: controller.signal,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.success) {
+        reportError(data.error || `Retry failed (${response.status})`);
+        return;
+      }
+      runtime.result = "";
+      const result = await followSession(tabId, controller);
+      await finishTabSession(tabId, controller, result);
+    } catch (error) {
+      if (!controller.signal.aborted) reportError(error.message);
+    } finally {
+      runtime.awaiting = false;
+      runtime.waiting.clear();
+      if (runtime.controller === controller) runtime.controller = null;
+      updateTabRun(tabId, {
+        isExecuting: false,
+        sessionId: "",
+        progressItems: [],
+      });
+    }
+  };
+
+  /**
    * Recreate tabs for uploads still known to the server, plus forms this
    * browser had prepared, so closing or reloading the page loses neither.
    */
   const restoreUploadSessions = async () => {
+    // History's "Upload again" hands over a release path for this page load.
+    // Take it before waiting for the server, and fill the first tab (the one
+    // shown now) right away, so later edits are kept and restoring sessions
+    // or drafts does not replace that tab.
+    const handoff = window.UAUploadHandoff?.takeRun() || { path: "", args: "" };
+    const handoffPath = handoff.path;
+    if (handoffPath) handlePathInputChange(handoffPath);
+    if (handoffPath && handoff.args) setCustomArgs(handoff.args);
     let sessions = [];
     try {
       const response = await apiFetch(`${API_BASE}/sessions`, {
@@ -6998,6 +7194,7 @@ function AudionutsUAGUI() {
 
     const firstTab = getTabRuntime("tab-1");
     const replaceFirstTab =
+      !handoffPath &&
       firstTab &&
       !firstTab.run.isExecuting &&
       !firstTab.sessionRecord &&
@@ -7032,13 +7229,13 @@ function AudionutsUAGUI() {
         String(session.label_detail || ""),
       );
     });
-    const restoredDrafts = drafts
-      .slice(0, room - restoredSessions.length)
-      .map((draft) => {
-        const runtime = createUploadTabRuntime();
-        runtime.view.form = { ...createUploadTabForm(), ...draft.form };
-        return newTab(runtime);
-      });
+    const draftRoom = Math.max(0, room - restoredSessions.length);
+    unrestoredDraftsRef.current = drafts.slice(draftRoom);
+    const restoredDrafts = drafts.slice(0, draftRoom).map((draft) => {
+      const runtime = createUploadTabRuntime();
+      runtime.view.form = { ...createUploadTabForm(), ...draft.form };
+      return newTab(runtime);
+    });
     const restored = [...restoredSessions, ...restoredDrafts];
 
     if (restored.length && replaceFirstTab) {
@@ -7084,7 +7281,7 @@ function AudionutsUAGUI() {
         },
       });
     });
-    saveUploadTabDrafts(drafts);
+    saveUploadTabDrafts([...drafts, ...unrestoredDraftsRef.current]);
   }, [
     uploadTabsRestored,
     uploadTabs,
@@ -8290,6 +8487,8 @@ function AudionutsUAGUI() {
 
   const saveExecutionDescription = async (content = descriptionDraft) => {
     if (!sessionId || descriptionAction) return;
+    // A response that arrives after the queue moved on belongs to the previous item.
+    const mediaId = descriptionMediaRef.current;
     setDescriptionAction("save");
     try {
       const response = await apiFetch(`${API_BASE}/execution_description`, {
@@ -8297,11 +8496,13 @@ function AudionutsUAGUI() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sessionId,
+          media_id: mediaId,
           content,
           version: descriptionVersion,
         }),
       });
       const data = await response.json().catch(() => null);
+      if (mediaId !== descriptionMediaRef.current) return;
       if (!response.ok || !data?.success) {
         if (response.status === 409 && Number.isInteger(data?.version)) {
           descriptionVersionRef.current = data.version;
@@ -8333,6 +8534,7 @@ function AudionutsUAGUI() {
 
   const resetExecutionDescription = async (sourceKey) => {
     if (!sessionId || descriptionAction) return;
+    const mediaId = descriptionMediaRef.current;
     setDescriptionAction(`reset:${sourceKey}`);
     try {
       const response = await apiFetch(
@@ -8342,12 +8544,14 @@ function AudionutsUAGUI() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             session_id: sessionId,
+            media_id: mediaId,
             source_key: sourceKey,
             version: descriptionVersion,
           }),
         },
       );
       const data = await response.json().catch(() => null);
+      if (mediaId !== descriptionMediaRef.current) return;
       if (!response.ok || !data?.success) {
         if (response.status === 409 && Number.isInteger(data?.version)) {
           descriptionVersionRef.current = data.version;
@@ -9315,10 +9519,10 @@ function AudionutsUAGUI() {
                           ? "Generating a new XXX cover"
                           : "Generate a new XXX cover"
                       }
-                      className="ua-processing-cover-action ua-accent-action absolute right-3 top-3 inline-flex flex-shrink-0 items-center gap-1.5 rounded-full p-2.5 text-xs font-semibold disabled:cursor-wait disabled:opacity-60"
+                      className="ua-processing-cover-action ua-accent-action absolute right-3 top-3 inline-flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full p-0 disabled:cursor-wait disabled:opacity-60"
                       title="Generate another cover from a different video frame"
                     >
-                      <span aria-hidden="true">
+                      <span aria-hidden="true" className="flex">
                         {coverAction === "regenerate" ? (
                           <SpinnerIcon />
                         ) : (
@@ -9840,6 +10044,11 @@ function AudionutsUAGUI() {
         </p>
       ))}
       {slot.rules && <p className="ua-run-gui-muted text-xs">{slot.rules}</p>}
+      {slot.rulesUrl && (
+        <p className="text-xs">
+          {renderRunGuiLink(slot.rulesUrl, `${slot.tracker} rules page`)}
+        </p>
+      )}
     </div>
   );
 
@@ -9956,8 +10165,10 @@ function AudionutsUAGUI() {
   /** Add ``flag value`` to the GUI answer, unless the flag is already there. */
   const insertRunGuiArg = (flag, value) => {
     const text = String(value || "");
-    const quoted = /[\s"']/.test(text)
-      ? `"${text.replace(/"/g, '\\"')}"`
+    // The answer is split with POSIX shlex, which drops a bare backslash and
+    // reads ``\\`` and ``\"`` as escapes inside double quotes.
+    const quoted = /[\s"'\\]/.test(text)
+      ? `"${text.replace(/[\\"]/g, "\\$&")}"`
       : text;
     setUserInput((current) => {
       const existing = String(current || "").trim();
@@ -10175,57 +10386,86 @@ function AudionutsUAGUI() {
     ].map(([group, label]) => {
       const items = options.filter((option) => option.group === group);
       if (!items.length) return null;
+      const collapsed = collapsedRunGuiOptionGroups.has(group);
+      const changedCount = items.filter(
+        (option) => option.key in changed,
+      ).length;
+      const toggle = () =>
+        setCollapsedRunGuiOptionGroups((prev) => {
+          const next = new Set(prev);
+          if (!next.delete(group)) next.add(group);
+          return next;
+        });
       return (
         <div key={group}>
-          {renderRunGuiSectionLabel(label)}
-          <div className="mt-1 flex flex-wrap gap-1.5">
-            {items.map((option) => {
-              const value =
-                option.key in changed ? changed[option.key] : option.value;
-              if (option.type === "choice") {
-                const choices = Array.isArray(option.choices)
-                  ? option.choices
-                  : [];
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand" : "Collapse"}
+            className="flex items-center gap-1"
+          >
+            {renderRunGuiSectionLabel(label)}
+            {collapsed && changedCount > 0 && (
+              <span className="ua-run-gui-count rounded-full px-1.5 text-[0.68rem] font-semibold">
+                {changedCount} changed
+              </span>
+            )}
+            <LucideIcon
+              name={collapsed ? "chevron-down" : "chevron-up"}
+              className="ua-run-gui-muted h-3.5 w-3.5"
+            />
+          </button>
+          {!collapsed && (
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {items.map((option) => {
+                const value =
+                  option.key in changed ? changed[option.key] : option.value;
+                if (option.type === "choice") {
+                  const choices = Array.isArray(option.choices)
+                    ? option.choices
+                    : [];
+                  return (
+                    <label
+                      key={option.key}
+                      className="ua-run-gui-choice flex items-center gap-2 rounded-lg border px-2.5 py-1 text-sm"
+                    >
+                      {option.label}
+                      <select
+                        value={value}
+                        onChange={(event) => update(option, event.target.value)}
+                        disabled={disabled}
+                        className="ua-run-gui-input rounded border px-1.5 py-0.5 text-sm disabled:opacity-50"
+                      >
+                        {choices.map((choice) => (
+                          <option key={choice} value={choice}>
+                            {choice}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                }
                 return (
                   <label
                     key={option.key}
-                    className="ua-run-gui-choice flex items-center gap-2 rounded-lg border px-2.5 py-1 text-sm"
+                    title={option.locked || option.hint || undefined}
+                    data-selected={value === true}
+                    className="ua-run-gui-choice flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-sm has-[:disabled]:cursor-default has-[:disabled]:opacity-60"
                   >
+                    <input
+                      type="checkbox"
+                      checked={value === true}
+                      onChange={() => update(option, value !== true)}
+                      disabled={disabled || Boolean(option.locked)}
+                      className="h-4 w-4 shrink-0"
+                    />
                     {option.label}
-                    <select
-                      value={value}
-                      onChange={(event) => update(option, event.target.value)}
-                      disabled={disabled}
-                      className="ua-run-gui-input rounded border px-1.5 py-0.5 text-sm disabled:opacity-50"
-                    >
-                      {choices.map((choice) => (
-                        <option key={choice} value={choice}>
-                          {choice}
-                        </option>
-                      ))}
-                    </select>
                   </label>
                 );
-              }
-              return (
-                <label
-                  key={option.key}
-                  title={option.locked || option.hint || undefined}
-                  data-selected={value === true}
-                  className="ua-run-gui-choice flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-sm has-[:disabled]:cursor-default has-[:disabled]:opacity-60"
-                >
-                  <input
-                    type="checkbox"
-                    checked={value === true}
-                    onChange={() => update(option, value !== true)}
-                    disabled={disabled || Boolean(option.locked)}
-                    className="h-4 w-4 shrink-0"
-                  />
-                  {option.label}
-                </label>
-              );
-            })}
-          </div>
+              })}
+            </div>
+          )}
         </div>
       );
     });
@@ -10630,7 +10870,14 @@ function AudionutsUAGUI() {
     const hasOptionImages = optionImages.some((image) =>
       /^https?:\/\//i.test(String(image || "")),
     );
-    const selectionKey = `${sessionId}:${prompt?.item}:${prompt?.id}`;
+    // Prompt ids restart in a retry's new process; the attempt keeps an old
+    // prompt's unsent edits out of the retry's prompt with the same id.
+    const selectionKey = [
+      sessionId,
+      view.attempt || 0,
+      prompt?.item,
+      prompt?.id,
+    ].join(":");
     const selectedChoices =
       runGuiSelected.key === selectionKey ? runGuiSelected.values : [];
     const optionButtons =
@@ -11090,10 +11337,64 @@ function AudionutsUAGUI() {
     </ol>
   );
 
+  /** The session a retry runs in; failed trackers need one the server keeps. */
+  const runGuiRetrySession = () =>
+    screenshotMode ? "" : getTabRuntime(activeTabId)?.sessionRecord || "";
+
+  /** A compact "Retry" button for failed trackers of a finished upload. */
+  const renderRunGuiRetryButton = (item, trackers, label, title) => (
+    <button
+      type="button"
+      onClick={() => retryFailedTrackers(item, trackers)}
+      disabled={isExecuting}
+      title={title}
+      className="ua-run-gui-choice inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-semibold disabled:opacity-50"
+    >
+      <LucideIcon name="refresh-cw" className="h-3.5 w-3.5" />
+      {label}
+    </button>
+  );
+
+  /** "Retry all failed" when several trackers of an item failed, and why a retry was refused. */
+  const renderRunGuiRetryAll = (rows, view) => {
+    const session = runGuiRetrySession();
+    if (!session) return null;
+    const item = rows[0]?.item;
+    const failed = RunGui.getRetryableTrackers(view, item);
+    const error =
+      runGuiRetryError && runGuiRetryError.session === session
+        ? runGuiRetryError.message
+        : "";
+    if (failed.length < 2 && !(error && failed.length)) return null;
+    return (
+      <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1.5">
+        {failed.length > 1 &&
+          renderRunGuiRetryButton(
+            item,
+            failed,
+            "Retry all failed",
+            `Upload again to ${failed.join(", ")}, reusing the prepared screenshots and description`,
+          )}
+        {error && (
+          <span
+            className="ua-run-gui-tone-text text-xs font-semibold"
+            data-tone="error"
+            role="alert"
+          >
+            {error}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   const renderRunGuiResultRow = (entry, view) => {
     const status =
       RUN_GUI_TRACKER_STATUS[entry.status] || RUN_GUI_TRACKER_STATUS.pending;
     const card = view.trackerDetails[`${entry.item}:${entry.tracker}`];
+    const retryable =
+      Boolean(runGuiRetrySession()) &&
+      RunGui.getRetryableTrackers(view, entry.item).includes(entry.tracker);
     return (
       <li key={`${entry.item}-${entry.tracker}`} className="py-1.5 text-sm">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
@@ -11117,6 +11418,13 @@ function AudionutsUAGUI() {
               entry.link,
               entry.torrentId ? `#${entry.torrentId}` : "Open",
               "text-xs",
+            )}
+          {retryable &&
+            renderRunGuiRetryButton(
+              entry.item,
+              [entry.tracker],
+              "Retry",
+              `Upload again to ${entry.tracker}, reusing the prepared screenshots and description`,
             )}
         </div>
         {entry.message && (
@@ -11251,6 +11559,8 @@ function AudionutsUAGUI() {
                       )}
                     </ul>
                   )}
+                  {group.rows.length > 0 &&
+                    renderRunGuiRetryAll(group.rows, view)}
                   {renderRunGuiItemNotes(group.notes)}
                 </div>
               </>,
@@ -11664,6 +11974,8 @@ function AudionutsUAGUI() {
                               )}
                             </ul>
                           )}
+                          {group.rows.length > 0 &&
+                            renderRunGuiRetryAll(group.rows, view)}
                           {renderRunGuiItemNotes(group.notes)}
                         </>,
                       )}
@@ -11742,6 +12054,30 @@ function AudionutsUAGUI() {
    * It is shown either in the sidebar or in the larger modal, never both,
    * because the tree's scroll position and keyboard focus use one ref.
    */
+  const renderFolderSearchControl = () => (
+    <div className="mt-2 min-w-0 text-xs">
+      <label className="inline-flex cursor-pointer items-center gap-2">
+        <input
+          type="checkbox"
+          className="ua-theme-checkbox h-4 w-4"
+          checked={fileBrowserFolderOnly}
+          onChange={(event) =>
+            changeFileBrowserSearchMode(event.target.checked)
+          }
+        />
+        Search this folder
+      </label>
+      {fileBrowserFolderOnly && (
+        <p
+          className="mt-1 break-all"
+          role={fileBrowserFolder ? undefined : "status"}
+        >
+          {fileBrowserFolder || "Select a folder in the tree before searching."}
+        </p>
+      )}
+    </div>
+  );
+
   const renderFileBrowserBody = (inModal) => (
     <>
       <div className="ua-upload-panel-header p-4 border-b">
@@ -11808,6 +12144,10 @@ function AudionutsUAGUI() {
             aria-label="Search files and folders"
             value={fileBrowserSearch}
             onChange={(e) => handleFileBrowserSearch(e.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                handleFileBrowserSearch(event.currentTarget.value);
+            }}
             placeholder="Search files and folders..."
             className={`w-full pl-8 pr-8 py-1.5 text-sm rounded border ${
               isDarkMode
@@ -11830,6 +12170,7 @@ function AudionutsUAGUI() {
             </button>
           )}
         </div>
+        {renderFolderSearchControl()}
       </div>
       {renderSelectAllBar()}
       <div
@@ -11844,7 +12185,8 @@ function AudionutsUAGUI() {
         }}
         className={`${!inModal && hasDescFile && !descBrowserCollapsed ? "flex-1 max-h-[50%]" : "flex-1"} min-h-0 overflow-y-auto`}
       >
-        {fileBrowserSearch ? (
+        {fileBrowserSearch &&
+        (fileBrowserSearchLoading || fileBrowserSearchResults) ? (
           fileBrowserSearchLoading ? (
             <div
               className={`p-4 text-center ${isDarkMode ? "text-gray-400" : "text-gray-500"}`}
@@ -12010,6 +12352,13 @@ function AudionutsUAGUI() {
                       aria-label="Search files and folders"
                       value={fileBrowserSearch}
                       onChange={(e) => handleFileBrowserSearch(e.target.value)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          !event.nativeEvent.isComposing
+                        )
+                          handleFileBrowserSearch(event.currentTarget.value);
+                      }}
                       placeholder="Search files and folders..."
                       className={`w-full pl-8 pr-8 py-1.5 text-sm rounded border ${
                         isDarkMode
@@ -12032,12 +12381,14 @@ function AudionutsUAGUI() {
                       </button>
                     )}
                   </div>
+                  {renderFolderSearchControl()}
                 </div>
                 {renderSelectAllBar()}
                 <div
                   className={`flex-1 overflow-y-auto ${hasDescFile && !descBrowserCollapsed ? "max-h-[50%]" : ""}`}
                 >
-                  {fileBrowserSearch ? (
+                  {fileBrowserSearch &&
+                  (fileBrowserSearchLoading || fileBrowserSearchResults) ? (
                     fileBrowserSearchLoading ? (
                       <div
                         className={`p-4 text-center ${isDarkMode ? "text-gray-400" : "text-gray-500"}`}

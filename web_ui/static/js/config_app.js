@@ -303,6 +303,10 @@ const WorkspaceSwitcher = ({ activeWorkspace, isDarkMode, stretch }) => {
     { id: "upload", label: "Upload", href: `${APP_BASE}/` },
     { id: "config", label: "Configuration", href: `${APP_BASE}/config` },
     { id: "stats", label: "Stats", href: `${APP_BASE}/stats` },
+    { id: "history", label: "History", href: `${APP_BASE}/history` },
+    ...(window.UA_DEBUG_TOOLS
+      ? [{ id: "debug", label: "Debug", href: `${APP_BASE}/debug` }]
+      : []),
   ];
 
   return (
@@ -420,6 +424,22 @@ function ConfigApplicationRail({
           <RailStatsIcon />
           <span>Stats</span>
         </a>
+        <a
+          href={`${APP_BASE}/history`}
+          className="ua-app-rail-button rounded-lg"
+        >
+          <RailAssetIcon name="history" />
+          <span>History</span>
+        </a>
+        {window.UA_DEBUG_TOOLS && (
+          <a
+            href={`${APP_BASE}/debug`}
+            className="ua-app-rail-button rounded-lg"
+          >
+            <RailAssetIcon name="debug" />
+            <span>Debug</span>
+          </a>
+        )}
       </nav>
 
       <div className="min-h-4 flex-1"></div>
@@ -514,6 +534,7 @@ const DEFAULT_WORKFLOW_GROUPS = [
       "ARR INTEGRATION",
       "METADATA CACHING",
       "MUSIC METADATA",
+      "XXX METADATA",
     ],
   },
   {
@@ -658,6 +679,8 @@ const METADATA_CACHE_SERVICE_LABELS = {
   myanonamouse: "MyAnonamouse",
   musicbrainz: "MusicBrainz",
   discogs: "Discogs",
+  tpdb: "ThePornDB",
+  blvckout: "BLVCKOUT",
 };
 
 const METADATA_CACHE_SERVICE_GROUPS = [
@@ -671,6 +694,7 @@ const METADATA_CACHE_SERVICE_GROUPS = [
     services: ["google_books", "openlibrary", "myanonamouse"],
   },
   { label: "Music", services: ["musicbrainz", "discogs"] },
+  { label: "Adult", services: ["tpdb", "blvckout"] },
 ];
 
 const CONFIG_HEADING_LABELS = {
@@ -683,6 +707,7 @@ const CONFIG_HEADING_LABELS = {
   "CLIENT SELECTION": "Client Selection",
   "METADATA CACHING": "Metadata Caching",
   "MUSIC METADATA": "Music Metadata",
+  "XXX METADATA": "XXX Metadata",
   "TRACKER SEARCH AND IMPORT": "Tracker Search and Import",
   "PROWLARR CREDENTIAL FALLBACK": "Prowlarr Credential Fallback",
   "IMAGE HOSTING": "Image Hosting",
@@ -711,7 +736,7 @@ const CONFIG_HEADING_LABELS = {
 
 const CONFIG_HEADING_DESCRIPTIONS = {
   "WEBUI SETTINGS":
-    "Control uploads when their browser disconnects. Saved changes apply to newly started uploads. Set the prompt timeout to 0 to wait indefinitely.",
+    "Choose what UA records for Stats and History. Changes to browser disconnect behavior and prompt timeout apply to newly started WebUI uploads.",
   "EXTERNAL TOOL PATHS":
     "Optional executable overrides. Leave fields blank to use automatically managed tools or executables on the system PATH. Check Tools detects their availability without downloading or installing anything.",
   "PROWLARR CREDENTIAL FALLBACK":
@@ -921,7 +946,7 @@ const loadCsrfToken =
   (typeof window !== "undefined" && window.loadCsrfToken) || (async () => {});
 
 const sensitiveKeyPattern =
-  /(api|username|password|announce_url|rss_key|passkey|qui_proxy_url|userhash)/i;
+  /(api|username|password|announce_url|rss_key|passkey|qui_proxy_url|userhash|secret|token|client_id|login_answer|rtorrent_url|webhook|user_key|ntfy_topic|^cookies$)/i;
 const isSensitiveKey = (key) => sensitiveKeyPattern.test(key || "");
 const isTorrentClientUserPass = (key, pathParts) =>
   pathParts.includes("TORRENT_CLIENTS") && /(user|pass)/i.test(key || "");
@@ -952,14 +977,17 @@ const DISPLAY_LABEL_OVERRIDES = {
   tag_overrides: "Release Group Overrides",
   hide_screenshot_header_if_only_section: "Hide Standalone Image Header",
   multiScreens: "Multiple Screenshots",
+  pack_mediainfo: "Pack MediaInfo Without Screenshots",
   charLimit: "Character Limit",
   fileLimit: "File Limit",
   processLimit: "Process Limit",
   dalexni_api: "Dalexni API Key",
   catbox_userhash: "Catbox Userhash (optional)",
+  freeimage_api: "freeimage.host API Key",
   imgbb_api: "ImgBB API Key",
   lensdump_api: "LensDump API Key",
   lostimg_api: "LostImg API Key",
+  luminapix_api: "LuminaPix API Key",
   midnightscene_api_key: "MidnightScene API Key",
   onlyimage_api: "OnlyImage API Key",
   passtheima_ge_api: "PassTheImage API Key",
@@ -970,6 +998,10 @@ const DISPLAY_LABEL_OVERRIDES = {
   utppm_api: "UTPPM API Key",
   zipline_api_key: "Zipline API Key",
   ggn_api_key: "GazelleGames API Key",
+  tpdb_api_key: "ThePornDB API Key",
+  blvckout_api_key: "BLVCKOUT API Key",
+  xxx_metadata_lookup: "Look Up XXX Metadata",
+  xxx_generate_names: "Name Non-Scene XXX Releases",
   audible_domain: "Audible Marketplace Domain",
   ffmpeg_path: "FFmpeg",
   ffprobe_path: "FFprobe",
@@ -1109,6 +1141,7 @@ const formatConfigFieldLabel = (key, pathParts = []) => {
       linked_folder: "Linked Folders",
       local_path: "Local Paths",
       remote_path: "Remote Paths",
+      match_existing_content: "Match Existing Content",
       watch_folder: "Watch Folder",
     };
     if (torrentClientFieldLabels[key]) return torrentClientFieldLabels[key];
@@ -1137,6 +1170,7 @@ const formatConfigFieldLabel = (key, pathParts = []) => {
       use_german_title: "Use German Title",
       use_italian_title: "Use Italian Title",
       add_web_source_to_desc: "Add Web Source to Description",
+      standard_description: "Standard Description",
       multiScreens: "Multiple Screenshots",
       charLimit: "Character Limit",
       fileLimit: "File Limit",
@@ -1183,6 +1217,17 @@ const INLINE_FIELD_HELP = {
     linkLabel: "Open Google Cloud",
     linkOnNewLine: true,
   },
+  tpdb_api_key: {
+    description:
+      "Create a ThePornDB API token for XXX scene and movie metadata: title, studio, performers, tags, synopsis, cover and banner.",
+    href: "https://theporndb.net/register",
+    linkLabel: "Sign up at ThePornDB",
+    linkOnNewLine: true,
+  },
+  blvckout_api_key: {
+    description:
+      "A BLVCKOUT API key with read permission, for XXX movie metadata.",
+  },
   twitch_client_id: {
     description:
       "Create a Twitch application to obtain credentials for IGDB metadata.",
@@ -1221,9 +1266,11 @@ const INLINE_FIELD_HELP = {
 
 const imageHostApiKeys = {
   catbox: ["catbox_userhash"],
+  freeimage: ["freeimage_api"],
   imgbb: ["imgbb_api"],
   lensdump: ["lensdump_api"],
   lostimg: ["lostimg_api"],
+  luminapix: ["luminapix_api"],
   ptscreens: ["ptscreens_api"],
   onlyimage: ["onlyimage_api"],
   dalexni: ["dalexni_api"],
@@ -1251,10 +1298,12 @@ const REDUNDANT_IMAGE_HOST_API_HELP_KEYS = new Set([
 const IMAGE_HOST_LABELS = {
   catbox: "Catbox",
   dalexni: "Dalexni",
+  freeimage: "freeimage.host",
   imgbb: "ImgBB",
   imgbox: "Imgbox",
   lensdump: "LensDump",
   lostimg: "LostImg",
+  luminapix: "LuminaPix",
   midnightscene: "MidnightScene",
   onlyimage: "OnlyImage",
   passtheimage: "PassTheImage",
@@ -1312,6 +1361,7 @@ const trackerDefaultOverrideKeys = new Set([
 const trackerNameMap = {
   AITHER: "Aither",
   ALPHARATIO: "AlphaRatio",
+  AMIGOSSHARE: "Amigos Share Club",
   ANTHELION: "Anthelion",
   ASIANCINEMA: "AsianCinema",
   AVISTAZ: "AvistaZ",
@@ -1334,10 +1384,12 @@ const trackerNameMap = {
   DRUNKENSLUG: "DrunkenSlug",
   EMUWAREZ: "eMuwarez",
   EXOTICAZ: "ExoticaZ",
+  FILEIPLAY: "FileIPlay",
   FILELIST: "FileList",
   FLOOD: "Flood",
   FUNFILE: "FunFile",
   GREATPOSTERWALL: "Great Poster Wall",
+  HAPPYFAPPY: "HappyFappy",
   HAWKEUNO: "hawke-uno",
   HDBITS: "HDBits",
   HDSPACE: "HD-Space",
@@ -1348,6 +1400,7 @@ const trackerNameMap = {
   ITATORRENTS: "ItaTorrents",
   IPTORRENTS: "IPTorrents",
   LASTDIGITALUNDERGROUND: "LastDigitalUnderground",
+  KUFIRC: "Kufirc",
   LAJIDUI: "lajidui",
   LEMONHD: "LemonHD",
   LATTEAM: "Lat-Team",
@@ -1359,6 +1412,7 @@ const trackerNameMap = {
   MIDNIGHTSCENE: "MidnightScene",
   MTEAM: "M-Team",
   NEBULANCE: "Nebulance",
+  NIGHTBLOOM: "Nightbloom",
   NORDICQUALITY: "NordicQuality",
   NZBGEEK: "NZBGeek",
   OLDTOONSWORLD: "OldToonsWorld",
@@ -1383,8 +1437,11 @@ const trackerNameMap = {
   RETROMOVIESCLUB: "Retro Movies Club",
   ROCKETHD: "RocketHD",
   SAMARITANO: "Samaritano",
+  SEEDCORE: "SeedCore",
   SEEDPOOL: "seedpool",
+  SHADOW: "Shadow",
   SHAREISLAND: "ShareIsland",
+  SIMURG: "Simurg",
   SKIPTHECOMMERCIALS: "SkipTheCommercials",
   SPEEDAPP: "SpeedApp",
   SWARMAZON: "Swarmazon",
@@ -2504,6 +2561,9 @@ function ConfigLeafEditor({
   const helpBelongsToTorrentClientCrossSeedNote =
     pathParts.includes("TORRENT_CLIENTS") &&
     ["qbit_cross_tag", "qbit_cross_cat", "content_layout"].includes(item.key);
+  const helpBelongsToTorrentClientExistingContentNote =
+    pathParts.includes("TORRENT_CLIENTS") &&
+    item.key === "match_existing_content";
   const hideRedundantImageHostHelp =
     pathParts[0] === "DEFAULT" &&
     (REDUNDANT_IMAGE_HOST_API_HELP_KEYS.has(item.key) ||
@@ -2516,6 +2576,7 @@ function ConfigLeafEditor({
     !helpBelongsToTorrentStorageNote &&
     !helpBelongsToTorrentClientOrganizationNote &&
     !helpBelongsToTorrentClientCrossSeedNote &&
+    !helpBelongsToTorrentClientExistingContentNote &&
     !hideRedundantImageHostHelp &&
     !isSuperSeedTrackerField
       ? getConfigHelpText(item, pathParts)
@@ -2567,6 +2628,11 @@ function ConfigLeafEditor({
   };
   const isContentLayoutField = (key, pathParts) => {
     return key === "content_layout" && pathParts.includes("TORRENT_CLIENTS");
+  };
+  const isMatchExistingContentField = (key, pathParts) => {
+    return (
+      key === "match_existing_content" && pathParts.includes("TORRENT_CLIENTS")
+    );
   };
   const torrentClientListFields = new Set([
     "linked_folder",
@@ -2847,7 +2913,10 @@ function ConfigLeafEditor({
     );
   }
 
-  if (typeof item.value === "boolean") {
+  if (
+    typeof item.value === "boolean" &&
+    !isMatchExistingContentField(item.key, pathParts)
+  ) {
     const originalValue = Boolean(item.value);
 
     return (
@@ -3249,6 +3318,63 @@ function ConfigLeafEditor({
     );
   }
 
+  if (isMatchExistingContentField(item.key, pathParts)) {
+    const matchExistingContentOptions = [
+      { value: "", label: "Off (Use Path Mapping)" },
+      { value: "prefer", label: "Prefer Existing Copy" },
+      { value: "require", label: "Require Existing Copy" },
+    ];
+    // Mirror the runtime parser: case and spacing are ignored, True means "prefer" and False is off.
+    const loweredExistingContentValue = selectedValue.trim().toLowerCase();
+    const normalizedExistingContentValue =
+      loweredExistingContentValue === "true"
+        ? "prefer"
+        : loweredExistingContentValue === "false"
+          ? ""
+          : loweredExistingContentValue;
+    const existingContentValue = matchExistingContentOptions.some(
+      (option) => option.value === normalizedExistingContentValue,
+    )
+      ? normalizedExistingContentValue
+      : selectedValue;
+    if (
+      !matchExistingContentOptions.some(
+        (option) => option.value === existingContentValue,
+      )
+    ) {
+      matchExistingContentOptions.unshift({
+        value: existingContentValue,
+        label: `${existingContentValue} (Unsupported)`,
+      });
+    }
+
+    const originalValue =
+      item.value === null || item.value === undefined ? "" : String(item.value);
+
+    return (
+      <div className="space-y-2">
+        <label htmlFor={fieldId} className={labelClass}>
+          {displayLabel}
+        </label>
+        <SelectDropdown
+          id={fieldId}
+          value={existingContentValue}
+          onChange={(newValue) => {
+            setSelectedValue(newValue);
+            onValueChange(path, newValue, {
+              originalValue,
+              isSensitive: false,
+              isRedacted: false,
+              readOnly: false,
+            });
+          }}
+          options={matchExistingContentOptions}
+          isDarkMode={isDarkMode}
+        />
+      </div>
+    );
+  }
+
   if (isLinkingField(item.key, pathParts)) {
     const linkingOptions = [
       { value: "", label: "None (Original Path)" },
@@ -3443,18 +3569,57 @@ function ConfigLeafEditor({
       normalizeClients(item.value),
     );
     const [isOpen, setIsOpen] = useState(false);
+    const [menuPosition, setMenuPosition] = useState(null);
     const dropdownRef = useRef(null);
+    const triggerRef = useRef(null);
+    const menuRef = useRef(null);
     const dropdownId = `${fieldId}--options`;
 
     useEffect(() => {
       setSelected(normalizeClients(item.value));
     }, [item.value]);
 
+    // The menu is portaled with fixed positioning so section/accordion
+    // containers with overflow-hidden cannot clip it.
+    React.useLayoutEffect(() => {
+      if (!isOpen) {
+        setMenuPosition(null);
+        return undefined;
+      }
+      const positionMenu = () => {
+        if (!triggerRef.current) return;
+        const bounds = triggerRef.current.getBoundingClientRect();
+        const viewportHeight = document.documentElement.clientHeight;
+        const spaceBelow = viewportHeight - bounds.bottom - 8;
+        const spaceAbove = bounds.top - 8;
+        const above = spaceBelow < Math.min(240, spaceAbove);
+        setMenuPosition({
+          left: bounds.left,
+          width: bounds.width,
+          maxHeight: Math.min(
+            240,
+            Math.max(0, above ? spaceAbove : spaceBelow),
+          ),
+          ...(above
+            ? { bottom: viewportHeight - bounds.top + 4 }
+            : { top: bounds.bottom + 4 }),
+        });
+      };
+      positionMenu();
+      window.addEventListener("resize", positionMenu);
+      document.addEventListener("scroll", positionMenu, true);
+      return () => {
+        window.removeEventListener("resize", positionMenu);
+        document.removeEventListener("scroll", positionMenu, true);
+      };
+    }, [isOpen, selected.length]);
+
     useEffect(() => {
       const handleClickOutside = (event) => {
         if (
           dropdownRef.current &&
-          !dropdownRef.current.contains(event.target)
+          !dropdownRef.current.contains(event.target) &&
+          !(menuRef.current && menuRef.current.contains(event.target))
         ) {
           setIsOpen(false);
         }
@@ -3506,6 +3671,7 @@ function ConfigLeafEditor({
         </div>
         <div className={`relative ${isOpen ? "z-30" : ""}`} ref={dropdownRef}>
           <div
+            ref={triggerRef}
             role="combobox"
             tabIndex={0}
             aria-controls={dropdownId}
@@ -3553,40 +3719,47 @@ function ConfigLeafEditor({
               className={`ua-config-accordion-chevron h-4 w-4 shrink-0 transition-transform ${isOpen ? "rotate-180" : "rotate-0"}`}
             />
           </div>
-          {isOpen && (
-            <div
-              id={dropdownId}
-              role="listbox"
-              aria-multiselectable="true"
-              className="ua-config-multiselect-menu absolute z-40 mt-1 max-h-60 w-full overflow-auto rounded-lg border shadow-lg"
-            >
-              {torrentClients.length === 0 ? (
-                <div className="ua-config-service-description px-3 py-2 text-sm">
-                  No torrent clients configured
-                </div>
-              ) : (
-                torrentClients.map((client) => (
-                  <div
-                    key={client}
-                    role="option"
-                    aria-selected={selected.includes(client)}
-                    data-selected={selected.includes(client) ? "true" : "false"}
-                    className="ua-config-multiselect-option cursor-pointer px-3 py-2"
-                  >
-                    <label className="flex w-full cursor-pointer items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(client)}
-                        onChange={() => toggleClient(client)}
-                        className="ua-theme-checkbox h-4 w-4"
-                      />
-                      {client}
-                    </label>
+          {isOpen &&
+            menuPosition &&
+            ReactDOM.createPortal(
+              <div
+                ref={menuRef}
+                id={dropdownId}
+                role="listbox"
+                aria-multiselectable="true"
+                style={menuPosition}
+                className="ua-config-multiselect-menu fixed z-50 overflow-auto rounded-lg border shadow-lg"
+              >
+                {torrentClients.length === 0 ? (
+                  <div className="ua-config-service-description px-3 py-2 text-sm">
+                    No torrent clients configured
                   </div>
-                ))
-              )}
-            </div>
-          )}
+                ) : (
+                  torrentClients.map((client) => (
+                    <div
+                      key={client}
+                      role="option"
+                      aria-selected={selected.includes(client)}
+                      data-selected={
+                        selected.includes(client) ? "true" : "false"
+                      }
+                      className="ua-config-multiselect-option cursor-pointer px-3 py-2"
+                    >
+                      <label className="flex w-full cursor-pointer items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={selected.includes(client)}
+                          onChange={() => toggleClient(client)}
+                          className="ua-theme-checkbox h-4 w-4"
+                        />
+                        {client}
+                      </label>
+                    </div>
+                  ))
+                )}
+              </div>,
+              triggerRef.current?.closest(".ua-config-page") || document.body,
+            )}
         </div>
       </div>
     );
@@ -4503,6 +4676,141 @@ function ReleaseGroupOverrides({
   );
 }
 
+function SettingsReauthModal({ totpRequired, onCancel, onConfirmed }) {
+  const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const dialogRef = useModalFocus(onCancel);
+
+  const submit = async (event) => {
+    event.preventDefault();
+    if (submitting || !password || (totpRequired && !totpCode.trim())) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const response = await apiFetch(`${API_BASE}/settings_reauth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password, totp_code: totpCode.trim() }),
+      });
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (_error) {
+        data = {};
+      }
+      if (response.ok && data.success) {
+        onConfirmed();
+        return;
+      }
+      setPassword("");
+      setTotpCode("");
+      setError(
+        response.status === 429
+          ? "Too many attempts. Try again later."
+          : data.error || "Password or 2FA code did not match.",
+      );
+    } catch (_error) {
+      setError("Unable to confirm the password. Try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+    >
+      <form
+        ref={dialogRef}
+        className="ua-config-modal w-full max-w-md overflow-hidden rounded-xl border shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-reauth-title"
+        tabIndex="-1"
+        onSubmit={submit}
+      >
+        <div className="ua-config-section-heading border-b px-4 py-3">
+          <h2 id="settings-reauth-title" className="text-base font-semibold">
+            Confirm your password
+          </h2>
+          <p className="ua-config-service-description mt-1 text-xs">
+            Settings can change which programs Upload Assistant runs, so changes
+            need a recent password confirmation. You won&apos;t be asked again
+            for 15 minutes.
+          </p>
+        </div>
+        <div className="space-y-3 p-4">
+          <div className="space-y-1">
+            <label
+              htmlFor="settings-reauth-password"
+              className="text-sm font-semibold"
+            >
+              Password
+            </label>
+            <input
+              id="settings-reauth-password"
+              type="password"
+              value={password}
+              className="ua-config-input w-full rounded-lg border px-3 py-2"
+              autoComplete="current-password"
+              data-ua-modal-initial-focus
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </div>
+          {totpRequired && (
+            <div className="space-y-1">
+              <label
+                htmlFor="settings-reauth-totp"
+                className="text-sm font-semibold"
+              >
+                2FA code
+              </label>
+              <input
+                id="settings-reauth-totp"
+                type="text"
+                inputMode="numeric"
+                value={totpCode}
+                className="ua-config-input w-full rounded-lg border px-3 py-2"
+                autoComplete="one-time-code"
+                onChange={(event) => setTotpCode(event.target.value)}
+              />
+            </div>
+          )}
+          {error && (
+            <p className="text-sm text-red-500" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 border-t px-4 py-3">
+          <button
+            type="button"
+            className="ua-config-service-action rounded-lg border px-4 py-2 text-sm font-semibold"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="ua-config-save-button rounded-lg px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={
+              submitting || !password || (totpRequired && !totpCode.trim())
+            }
+          >
+            {submitting ? "Confirming…" : "Confirm"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function FolderPickerModal({ fieldLabel, onCancel, onSelect }) {
   const [pathHistory, setPathHistory] = useState([]);
   const [items, setItems] = useState([]);
@@ -5105,6 +5413,11 @@ function TorrentClientSettings({
         : ["linking"],
     },
     {
+      id: "existing-content",
+      title: "Existing Content",
+      keys: ["match_existing_content"],
+    },
+    {
       id: "watch",
       title: "Watch Folder",
       keys: ["watch_folder"],
@@ -5223,6 +5536,16 @@ function TorrentClientSettings({
                   different layout.
                 </p>
               </div>
+            )}
+            {group.id === "existing-content" && (
+              <p className="ua-config-service-description mt-3 text-xs leading-relaxed">
+                <span className="font-semibold">Match Existing Content:</span>{" "}
+                For a client that seeds its own copy of your files, such as a
+                seedbox. Before adding, UA looks in this client for a complete
+                torrent with the same files and seeds from its folder, without
+                path mapping or linking. Prefer falls back to the path mapping
+                when no copy is found; Require skips this client instead.
+              </p>
             )}
             {group.id === "linking" && (
               <div className="ua-config-service-description mt-3 space-y-1 text-xs leading-relaxed">
@@ -5408,6 +5731,7 @@ function ApiKeyExpiryStatus({
 
 function TrackerDefaultOverrides({
   items,
+  locked = false,
   pathParts,
   isDarkMode,
   pendingChanges,
@@ -5425,6 +5749,9 @@ function TrackerDefaultOverrides({
       onValueChange,
     });
   const activeCount = items.filter((item) => fieldState(item).enabled).length;
+  // Injection Delay is not a description setting.
+  const isLocked = (item) => locked && item.key !== "inject_delay";
+  const unlockedItems = items.filter((item) => !isLocked(item));
   const groups = [
     {
       title: "Images & Screenshots",
@@ -5482,9 +5809,11 @@ function TrackerDefaultOverrides({
             Tracker-Specific DEFAULT Overrides
           </span>
           <span className="ua-config-service-description mt-1 block text-xs font-normal">
-            {activeCount > 0
-              ? `${activeCount} ${activeCount === 1 ? "field overrides" : "fields override"} DEFAULT. All others inherit.`
-              : "All fields inherit DEFAULT settings."}
+            {locked
+              ? "Description settings are not used while Standard Description is on."
+              : activeCount > 0
+                ? `${activeCount} ${activeCount === 1 ? "field overrides" : "fields override"} DEFAULT. All others inherit.`
+                : "All fields inherit DEFAULT settings."}
           </span>
         </span>
         <span className="ua-config-service-action shrink-0 text-xs font-medium">
@@ -5493,6 +5822,12 @@ function TrackerDefaultOverrides({
       </button>
       {isOpen && (
         <div className="ua-config-accordion-panel space-y-5 border-t p-4">
+          {locked && (
+            <p className="ua-config-service-description text-xs leading-relaxed">
+              Standard Description is on, so the description settings are not
+              used. Turn it off to use them.
+            </p>
+          )}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             <p className="ua-config-service-description min-w-0 flex-1 text-xs leading-relaxed">
               Tick a field to override DEFAULT for this tracker. Untick it to
@@ -5504,9 +5839,11 @@ function TrackerDefaultOverrides({
                 type="button"
                 className="ua-config-service-action rounded-md border px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
                 aria-label={`Enable all DEFAULT overrides for ${pathParts[1]}`}
-                disabled={activeCount === items.length}
+                disabled={unlockedItems.every(
+                  (item) => fieldState(item).enabled,
+                )}
                 onClick={() =>
-                  items.forEach((item) => setFieldEnabled(item, true))
+                  unlockedItems.forEach((item) => setFieldEnabled(item, true))
                 }
               >
                 Enable all
@@ -5515,9 +5852,11 @@ function TrackerDefaultOverrides({
                 type="button"
                 className="ua-config-service-action rounded-md border px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
                 aria-label={`Disable all DEFAULT overrides for ${pathParts[1]}`}
-                disabled={activeCount === 0}
+                disabled={unlockedItems.every(
+                  (item) => !fieldState(item).enabled,
+                )}
                 onClick={() =>
-                  items.forEach((item) => setFieldEnabled(item, false))
+                  unlockedItems.forEach((item) => setFieldEnabled(item, false))
                 }
               >
                 Disable all
@@ -5537,6 +5876,7 @@ function TrackerDefaultOverrides({
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
                   {groupItems.map((item) => {
                     const state = fieldState(item);
+                    const itemLocked = isLocked(item);
                     const label = formatConfigFieldLabel(item.key, pathParts);
                     const helpText = getConfigHelpText(item, pathParts);
                     const displayValue = state.enabled
@@ -5556,6 +5896,7 @@ function TrackerDefaultOverrides({
                             <input
                               type="checkbox"
                               checked={state.enabled}
+                              disabled={itemLocked}
                               aria-label={`Override ${label} for ${pathParts[1]}`}
                               className="ua-theme-checkbox h-4 w-4 shrink-0"
                               onChange={(event) =>
@@ -5571,8 +5912,8 @@ function TrackerDefaultOverrides({
                           )}
                         </div>
                         <fieldset
-                          disabled={!state.enabled}
-                          className={`min-w-0 ${state.enabled ? "" : "opacity-50"}`}
+                          disabled={!state.enabled || itemLocked}
+                          className={`min-w-0 ${state.enabled && !itemLocked ? "" : "opacity-50"}`}
                         >
                           <ConfigLeaf
                             item={{ ...item, value: coerceValue(displayValue) }}
@@ -5627,12 +5968,25 @@ function TrackerSettings({
   const overrideItems = editableItems.filter((item) =>
     trackerDefaultOverrideKeys.has(item.key),
   );
+  const standardDescriptionItem = itemByKey.get("standard_description");
+  const standardDescriptionChange = pendingChanges?.get(
+    [...pathParts, "standard_description"].join("/"),
+  );
+  const standardDescriptionValue = standardDescriptionChange
+    ? standardDescriptionChange.value
+    : standardDescriptionItem?.value;
+  const overridesLocked =
+    Boolean(standardDescriptionItem) &&
+    String(standardDescriptionValue ?? true)
+      .trim()
+      .toLowerCase() !== "false";
   const groupDefinitions = [
     {
       id: "authentication",
       title: "Authentication & Connection",
       keys: [
         "api_key",
+        "torznab_api_key",
         "announce_url",
         "my_announce_url",
         "username",
@@ -5694,7 +6048,12 @@ function TrackerSettings({
     {
       id: "description",
       title: "Tracker Description Options",
-      keys: ["custom_layout", "img_rehost", "add_web_source_to_desc"],
+      keys: [
+        "standard_description",
+        "custom_layout",
+        "img_rehost",
+        "add_web_source_to_desc",
+      ],
     },
     {
       id: "metadata",
@@ -5811,6 +6170,7 @@ function TrackerSettings({
       {overrideItems.length > 0 && (
         <TrackerDefaultOverrides
           items={overrideItems}
+          locked={overridesLocked}
           pathParts={pathParts}
           isDarkMode={isDarkMode}
           pendingChanges={pendingChanges}
@@ -6512,7 +6872,11 @@ function TrackerManager({
       requirements.push({ id, label, complete, note: options.note || "" });
     };
 
-    addRequirement("api", "API credentials", ["ApiUser", "api_key"]);
+    addRequirement("api", "API credentials", [
+      "ApiUser",
+      "api_key",
+      "torznab_api_key",
+    ]);
     const announceKeys = fields.has("announce_url")
       ? fields.has("my_announce_url")
         ? ["announce_url", "my_announce_url"]
@@ -10100,6 +10464,25 @@ function ConfigApp() {
   );
   const folderPickerResolveRef = useRef(null);
   const [folderPicker, setFolderPicker] = useState(null);
+  // Requests that need a password confirmation share one prompt (see
+  // uaApiFetch in shared_utils.js).
+  const settingsReauthRef = useRef(null);
+  const [settingsReauth, setSettingsReauth] = useState(null);
+  useEffect(() => {
+    window.UAReauthPrompt = ({ totpRequired } = {}) => {
+      if (settingsReauthRef.current) return settingsReauthRef.current.promise;
+      let resolve;
+      const promise = new Promise((done) => {
+        resolve = done;
+      });
+      settingsReauthRef.current = { promise, resolve };
+      setSettingsReauth({ totpRequired: Boolean(totpRequired) });
+      return promise;
+    };
+    return () => {
+      delete window.UAReauthPrompt;
+    };
+  }, []);
   const [renameClientSource, setRenameClientSource] = useState("");
   const [clientTestStates, setClientTestStates] = useState(new Map());
   const [prowlarrTestState, setProwlarrTestState] = useState(null);
@@ -11132,7 +11515,20 @@ function ConfigApp() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: clientName, config: clientConfig }),
+          body: JSON.stringify({
+            name: clientName,
+            // Saved credentials arrive as <REDACTED>; the server fills them
+            // in from this saved client (its pre-rename name, if renamed).
+            saved_name:
+              sections
+                .find((section) => section.section === "TORRENT_CLIENTS")
+                ?.items?.find(
+                  (item) =>
+                    String(item.key).toLowerCase() ===
+                    String(clientName).toLowerCase(),
+                )?.renamedFrom || clientName,
+            config: clientConfig,
+          }),
         },
       );
       const data = await response.json();
@@ -12234,6 +12630,13 @@ function ConfigApp() {
     if (resolve) resolve(selectedPath || null);
   };
 
+  const finishSettingsReauth = (confirmed) => {
+    const pending = settingsReauthRef.current;
+    settingsReauthRef.current = null;
+    setSettingsReauth(null);
+    if (pending) pending.resolve(confirmed);
+  };
+
   const handleLogout = async () => {
     try {
       const resp = await apiFetch("/logout", { method: "POST" });
@@ -12255,6 +12658,13 @@ function ConfigApp() {
         (isDarkMode ? "ua-mode-dark" : "ua-mode-light")
       }
     >
+      {settingsReauth && (
+        <SettingsReauthModal
+          totpRequired={settingsReauth.totpRequired}
+          onCancel={() => finishSettingsReauth(false)}
+          onConfirmed={() => finishSettingsReauth(true)}
+        />
+      )}
       {folderPicker && (
         <FolderPickerModal
           fieldLabel={folderPicker.fieldLabel}

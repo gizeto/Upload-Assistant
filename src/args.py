@@ -6,19 +6,18 @@ import datetime
 import re
 import sys
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import Any, TextIO, cast
 
 import argcomplete
 
 from src.app_paths import DATA_DIR
 from src.audible import normalize_audible_url
 from src.bluray_com import normalize_bluray_url
-
-if TYPE_CHECKING:
-    from src.meta import Meta
+from src.meta import Meta
+from src.upload_schedule import parse_duration, resolve_upload_at
 
 MUSIC_MEDIA_CHOICES = ("cd", "web", "vinyl", "dvd", "bd", "soundboard", "sacd", "dat", "cassette")
 MUSIC_RELEASE_TYPE_CHOICES = (
@@ -56,18 +55,32 @@ def _has_configured_value(options: Mapping[str, Any]) -> bool:
     return False
 
 
+def _set_completer(action: argparse.Action, completer: object) -> None:
+    attr = "completer"
+    setattr(action, attr, completer)
+
+
+def _to_str_list(value: object) -> list[str]:
+    if isinstance(value, list):
+        items: list[object] = cast(list[object], value)
+        return [str(item) for item in items]
+    return []
+
+
 def configured_tracker_completions(config: Mapping[str, Any], cookies_dir: Path | None = None) -> dict[str, str]:
     """Return configured tracker names suitable for shell completion."""
-    trackers = config.get("TRACKERS", {})
-    if not isinstance(trackers, Mapping):
+    trackers_raw: object = config.get("TRACKERS", {})
+    if not isinstance(trackers_raw, Mapping):
         return {}
 
+    trackers_map: Mapping[str, object] = cast(Mapping[str, object], trackers_raw)
     configured: dict[str, str] = {}
-    default_trackers = trackers.get("default_trackers", "")
+    default_trackers = trackers_map.get("default_trackers", "")
+    default_names: Sequence[object]
     if isinstance(default_trackers, str):
         default_names = default_trackers.split(",")
     elif isinstance(default_trackers, Sequence):
-        default_names = default_trackers
+        default_names = cast(Sequence[object], default_trackers)
     else:
         default_names = ()
     for name in default_names:
@@ -83,10 +96,10 @@ def configured_tracker_completions(config: Mapping[str, Any], cookies_dir: Path 
     except OSError:
         cookie_files = ()
 
-    for name, options in trackers.items():
+    for raw_name, options in trackers_map.items():
         if not isinstance(options, Mapping):
             continue
-        tracker_name = str(name).strip()
+        tracker_name = str(raw_name).strip()
         if not tracker_name:
             continue
         tracker_key = tracker_name.lower()
@@ -120,6 +133,33 @@ def configured_tracker_completions(config: Mapping[str, Any], cookies_dir: Path 
     return configured
 
 
+_TMDB_TYPED_ID = re.compile(r"(?:^|/)(tv|movie)/(\d+)(?:-[^/]*)?(?:/|$)")
+_TMDB_BARE_ID = re.compile(r"(\d+)(?:-[^/]*)?")
+
+
+def parse_tmdb_reference(value: object) -> tuple[str | None, int]:
+    """Read a TMDB ID, ``movie/603``, or a themoviedb.org URL into (category, id).
+
+    The site's own links add a title slug (``/movie/603-the-matrix``) and may point
+    below the title (``/tv/1396-breaking-bad/season/1``). The category is None when
+    the value does not say; the ID is 0 when it cannot be read.
+    """
+    text = str(value or "").strip().lower()
+    if text.startswith("http"):
+        try:
+            text = urllib.parse.urlparse(text).path
+        except ValueError:
+            return None, 0
+    text = text.strip("/")
+    typed = _TMDB_TYPED_ID.search(text)
+    if typed:
+        return typed.group(1).upper(), int(typed.group(2))
+    bare = _TMDB_BARE_ID.fullmatch(text)
+    if bare:
+        return None, int(bare.group(1))
+    return None, 0
+
+
 def read_paths_from_stdin(argv: Sequence[str], stream: TextIO) -> tuple[list[str], list[str]]:
     args = list(argv)
     option_count = args.count(PATHS_FROM_STDIN_OPTION)
@@ -149,6 +189,21 @@ def read_paths_from_stdin(argv: Sequence[str], stream: TextIO) -> tuple[list[str
     return args, paths
 
 
+def _upload_at_arg(value: str) -> str:
+    """Validate --upload-at while parsing, so a typo fails before the release is prepared."""
+    try:
+        return resolve_upload_at(value).isoformat(timespec="seconds")
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _duration_arg(value: str) -> int:
+    try:
+        return parse_duration(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 class ShortHelpFormatter(argparse.HelpFormatter):
     """
     Custom formatter for short help (-h)
@@ -172,6 +227,8 @@ Common options:
   -tvmaze, --tvmaze          Specify the TVMaze id to use
   -tvdb, --tvdb              Specify the TVDB id to use
   --queue (queue name)       Process an entire folder (including files/subfolders) in a queue
+  --upload-at TIME           Upload at HH:MM or 'YYYY-MM-DD HH:MM' (duplicates are checked again)
+  --upload-interval DURATION Minimum time between uploads in a queue (e.g. 30m, 1h30m)
   -mf, --manual_frames       Comma-separated list of frame numbers to use for screenshots
   --description              Inline custom description block
   -df, --descfile            Path to custom description file
@@ -301,17 +358,19 @@ def tracker_cli_aliases(config: Mapping[str, Any]) -> dict[str, str]:
     from src.meta import Meta
     from src.trackersetup import tracker_class_map
 
-    trackers = config.get("TRACKERS", {})
-    if not isinstance(trackers, Mapping):
+    trackers_raw: object = config.get("TRACKERS", {})
+    if not isinstance(trackers_raw, Mapping):
         return {}
 
+    trackers_map: Mapping[str, object] = cast(Mapping[str, object], trackers_raw)
     canonical_names = set(tracker_class_map) | {"MANUAL", "USENET"}
     aliases: dict[str, str] = {}
-    for name, options in trackers.items():
+    for raw_name, options in trackers_map.items():
         if not isinstance(options, Mapping):
             continue
-        canonical = str(name).upper()
-        alias_value = options.get("cli_alias")
+        options_map: Mapping[str, object] = cast(Mapping[str, object], options)
+        canonical = str(raw_name).upper()
+        alias_value = options_map.get("cli_alias")
         if not isinstance(alias_value, str) or not alias_value.strip():
             continue
         alias = alias_value.strip().upper()
@@ -343,14 +402,17 @@ class Args:
         except ValueError as error:
             parser.error(str(error))
 
-    def parse(self, argv: Sequence[str], meta: Meta) -> tuple[Meta, CustomArgumentParser, list[str]]:
+    def parse(self, argv: Sequence[str], meta: Meta | None = None) -> tuple[Meta, CustomArgumentParser, list[str]]:
+        """Parse command-line arguments into ``meta``; return it with the parser and the arguments left over."""
+        if meta is None:
+            meta = Meta()
         input = list(argv)
         parser = CustomArgumentParser(
             usage="upload.py [path...] [options]",
         )
 
-        def make_dict_completer(choices_dict):
-            def completer(prefix: str, **_: Any):
+        def make_dict_completer(choices_dict: Mapping[str, str]) -> Callable[..., dict[str, str]]:
+            def completer(prefix: str, **_: Any) -> dict[str, str]:
                 return {k: v for k, v in choices_dict.items() if k.lower().startswith(prefix.lower())}
 
             return completer
@@ -459,6 +521,7 @@ class Args:
                 "xone": "Xbox One",
                 "xsx": "Xbox Series X/S",
                 "switch": "Nintendo Switch",
+                "switch2": "Nintendo Switch 2",
                 "3ds": "Nintendo 3DS",
                 "nds": "Nintendo DS",
                 "wiiu": "Nintendo Wii U",
@@ -472,6 +535,7 @@ class Args:
             {
                 "catbox": "Catbox",
                 "imgbb": "ImgBB",
+                "freeimage": "freeimage.host",
                 "imgbox": "Imgbox",
                 "pixhost": "Pixhost",
                 "lensdump": "Lensdump",
@@ -480,6 +544,7 @@ class Args:
                 "dalexni": "Dalexni",
                 "zipline": "Zipline",
                 "midnightscene": "MidnightScene",
+                "luminapix": "LuminaPix",
                 "passtheimage": "PassTheImage",
                 "seedpool_cdn": "Seedpool CDN",
                 "thrimg": "THRImg",
@@ -505,6 +570,22 @@ class Args:
         )
         parser.add_argument("--queue", nargs=1, required=False, help="(--queue queue_name) Process an entire folder (files/subfolders) in a queue")
         parser.add_argument("-lq", "--limit-queue", dest="limit_queue", nargs=1, required=False, help="Limit the amount of queue files processed", default=0)
+        parser.add_argument(
+            "--upload-at",
+            dest="upload_at",
+            type=_upload_at_arg,
+            required=False,
+            metavar="TIME",
+            help="Wait until this local time to upload, after preparing the release: HH:MM (next occurrence) or 'YYYY-MM-DD HH:MM'. Duplicates are checked again before the upload.",
+        )
+        parser.add_argument(
+            "--upload-interval",
+            dest="upload_interval",
+            type=_duration_arg,
+            required=False,
+            metavar="DURATION",
+            help="Minimum time between uploads in one run, for example 90s, 30m or 1h30m (default: DEFAULT.upload_interval). Duplicates are checked again after a wait.",
+        )
         parser.add_argument(
             "-sc",
             "--site-check",
@@ -554,7 +635,7 @@ class Args:
             choices=["movie", "tv", "sports", "fanres", "book", "game", "music", "xxx"],
             dest="manual_category",
         )
-        action_c.completer = category_completer
+        _set_completer(action_c, category_completer)
         parser.add_argument("--music-artist", nargs=1, required=False, help="MUSIC: main artist(s), separated by &", dest="music_artist")
         parser.add_argument("--music-album", nargs=1, required=False, help="MUSIC: album/release title", dest="music_album")
         action_music_media = parser.add_argument(
@@ -566,7 +647,7 @@ class Args:
             help="MUSIC: source medium (CD, WEB, Vinyl, DVD, BD, Soundboard, SACD, DAT, Cassette)",
             dest="music_media",
         )
-        action_music_media.completer = music_media_completer
+        _set_completer(action_music_media, music_media_completer)
         action_music_rel_type = parser.add_argument(
             "--music-release-type",
             nargs=1,
@@ -576,7 +657,7 @@ class Args:
             help="MUSIC: Orpheus release type (album, ep, single, compilation, live album, etc.)",
             dest="music_release_type",
         )
-        action_music_rel_type.completer = music_release_type_completer
+        _set_completer(action_music_rel_type, music_release_type_completer)
         parser.add_argument(
             "--music-release-year", nargs=1, required=False, help="MUSIC: concrete release/pressing year (not the original group year)", dest="music_release_year"
         )
@@ -647,7 +728,7 @@ class Args:
             choices=["disc", "remux", "encode", "webdl", "web-dl", "webrip", "hdtv", "dvdrip"],
             dest="manual_type",
         )
-        action_t.completer = type_completer
+        _set_completer(action_t, type_completer)
         action_source = parser.add_argument(
             "--source",
             nargs=1,
@@ -656,7 +737,7 @@ class Args:
             choices=["Blu-ray", "BluRay", "DVD", "DVD5", "DVD9", "HDDVD", "WEB", "HDTV", "UHDTV", "LaserDisc", "DCP"],
             dest="manual_source",
         )
-        action_source.completer = source_completer
+        _set_completer(action_source, source_completer)
         action_res = parser.add_argument(
             "-res",
             "--resolution",
@@ -665,7 +746,7 @@ class Args:
             help="Resolution [2160p, 1080p, 1080i, 720p, 576p, 576i, 480p, 480i, 8640p, 4320p, OTHER]",
             choices=["2160p", "1080p", "1080i", "720p", "576p", "576i", "480p", "480i", "8640p", "4320p", "other"],
         )
-        action_res.completer = resolution_completer
+        _set_completer(action_res, resolution_completer)
         parser.add_argument("-tmdb", "--tmdb", nargs=1, required=False, help="TMDb ID (use movie/ or tv/ prefix)", type=str, dest="tmdb_manual")
         imdb_group = parser.add_mutually_exclusive_group()
         imdb_group.add_argument("-imdb", "--imdb", nargs=1, required=False, help="IMDb ID", type=str, dest="imdb_manual")
@@ -683,8 +764,24 @@ class Args:
         parser.add_argument("-tvdb", "--tvdb", nargs=1, required=False, help="TVDB ID", type=str, dest="tvdb_manual")
         parser.add_argument("-douban", "--douban", nargs=1, required=False, help="Douban ID (Number only)", dest="douban_manual", default=0)
         parser.add_argument("--no-metadata-cache", action="store_true", required=False, help="Do not read or write the persistent metadata cache", dest="no_metadata_cache")
+        parser.add_argument(
+            "--no-saved-ids",
+            action="store_true",
+            required=False,
+            help="Do not reuse the IDs confirmed for this release in an earlier run",
+            dest="no_saved_ids",
+        )
         parser.add_argument("-igdb", "--igdb", nargs=1, required=False, help="IGDB ID", type=str, dest="igdb_manual")
         parser.add_argument("-steam", "--steam", nargs=1, required=False, help="Steam App ID or URL", type=str, dest="steam_manual")
+        parser.add_argument(
+            "--tpdb",
+            nargs=1,
+            required=False,
+            help="ThePornDB scene or movie ID or link for an XXX release (e.g. scenes/ID or movies/ID)",
+            type=str,
+            dest="tpdb_manual",
+        )
+        parser.add_argument("--blvckout", nargs=1, required=False, help="BLVCKOUT release ID or link for an XXX movie", type=str, dest="blvckout_manual")
         parser.add_argument("-g", "--tag", nargs="*", required=False, help="Group Tag", type=str)
         parser.add_argument("-serv", "--service", nargs="*", required=False, help="Streaming Service", type=str)
         parser.add_argument("-dist", "--distributor", nargs="*", required=False, help="Disc Distributor e.g.(Criterion, BFI, etc.)", type=str)
@@ -802,12 +899,12 @@ class Args:
             "--platforms",
             nargs=1,
             required=False,
-            help="Game platform (PC, PS5, PS4, PS3, PS2, Xbox, X360, XOne, XSX, Switch, 3DS, NDS, WiiU, Wii, Mac, Linux)",
+            help="Game platform (PC, PS5, PS4, PS3, PS2, Xbox, X360, XOne, XSX, Switch, Switch2, 3DS, NDS, WiiU, Wii, Mac, Linux)",
             type=str.lower,
-            choices=["pc", "ps5", "ps4", "ps3", "ps2", "xbox", "x360", "xone", "xsx", "switch", "3ds", "nds", "wiiu", "wii", "mac", "linux"],
+            choices=["pc", "ps5", "ps4", "ps3", "ps2", "xbox", "x360", "xone", "xsx", "switch", "switch2", "ns2", "3ds", "nds", "wiiu", "wii", "mac", "linux"],
             dest="manual_platform",
         )
-        action_plat.completer = platform_completer
+        _set_completer(action_plat, platform_completer)
         parser.add_argument("--game-title", nargs="*", required=False, help="GAME title (overrides auto-detected value)", dest="game_title")
         parser.add_argument("--developer", nargs="*", required=False, help="GAME developer (overrides auto-detected value)", dest="game_developer")
         parser.add_argument(
@@ -836,7 +933,7 @@ class Args:
             choices=["full_game", "full_game_dlc", "dlc", "update"],
             dest="game_subcategory",
         )
-        action_gsc.completer = game_subcategory_completer
+        _set_completer(action_gsc, game_subcategory_completer)
         parser.add_argument(
             "-mc", "--commentary", dest="manual_commentary", action="store_true", required=False, help="Manually indicate whether commentary tracks are included"
         )
@@ -957,6 +1054,7 @@ class Args:
             choices=[
                 "catbox",
                 "imgbb",
+                "freeimage",
                 "imgbox",
                 "pixhost",
                 "lensdump",
@@ -965,6 +1063,7 @@ class Args:
                 "dalexni",
                 "zipline",
                 "midnightscene",
+                "luminapix",
                 "passtheimage",
                 "seedpool_cdn",
                 "thrimg",
@@ -972,7 +1071,7 @@ class Args:
                 "lostimg",
             ],
         )
-        action_ih.completer = imghost_completer
+        _set_completer(action_ih, imghost_completer)
         parser.add_argument("-siu", "--skip-imagehost-upload", dest="skip_imghost_upload", action="store_true", required=False, help="Skip Uploading to an image host")
         parser.add_argument("-th", "--torrenthash", nargs=1, required=False, help="Torrent Hash to re-use from your client's session directory")
         parser.add_argument("-nfo", "--nfo", action="store_true", required=False, help="Use .nfo in directory for description")
@@ -1042,7 +1141,7 @@ class Args:
             help="Set max piece size allowed in MiB for default torrent creation (default 128 MiB)",
             choices=["1", "2", "4", "8", "16", "32", "64", "128"],
         )
-        action_mps.completer = max_piece_size_completer
+        _set_completer(action_mps, max_piece_size_completer)
         parser.add_argument("-nh", "--nohash", action="store_true", required=False, help="Don't hash .torrent")
         parser.add_argument("-rh", "--rehash", action="store_true", required=False, help="DO hash .torrent")
         parser.add_argument("-mkbrr", "--mkbrr", action="store_true", required=False, help="Use mkbrr for torrent hashing")
@@ -1076,7 +1175,13 @@ class Args:
         )
         parser.add_argument("-stk", "--sticky", action="store_true", required=False, help="Sticky torrent (Pinned)")
         parser.add_argument("-ref", "--refundable", action="store_true", required=False, help="Refundable torrent (Aither, internal/staff only)")
-        parser.add_argument("-client", "--client", nargs=1, required=False, help="Use this torrent client instead of default")
+        parser.add_argument(
+            "-client",
+            "--client",
+            nargs=1,
+            required=False,
+            help="Use these torrent clients instead of the configured ones (comma-separated, e.g. qbit,rtorrent; 'none' to skip)",
+        )
         parser.add_argument("-qbt", "--qbit-tag", dest="qbit_tag", nargs=1, required=False, help="Add to qbit with this tag")
         parser.add_argument("-qbc", "--qbit-cat", dest="qbit_cat", nargs=1, required=False, help="Add to qbit with this category")
         parser.add_argument("-qbcon", "--qbit-bw-control", action="store_true", required=False, help="Enable all qBittorrent bandwidth checks", dest="qbit_bandwidth_control")
@@ -1098,7 +1203,7 @@ class Args:
             choices=["concurrent", "usenet", "tracker"],
             help="Set the upload order when both torrent trackers and Usenet are selected ('concurrent', 'usenet', 'tracker')",
         )
-        action_uo.completer = upload_order_completer
+        _set_completer(action_uo, upload_order_completer)
         parser.add_argument("-rtl", "--rtorrent-label", dest="rtorrent_label", nargs=1, required=False, help="Add to rtorrent with this label")
 
         def _tracker_completer(prefix: str, **_: Any) -> dict[str, str]:
@@ -1110,7 +1215,7 @@ class Args:
             return {t: desc for t, desc in configured.items() if t.startswith(prefix.lower())}
 
         tk_action = parser.add_argument("-tk", "--trackers", nargs=1, required=False, help="Upload to these trackers, comma separated (--trackers blu,bhd) including manual")
-        tk_action.completer = _tracker_completer
+        _set_completer(tk_action, _tracker_completer)
 
         rtk_action = parser.add_argument(
             "-rtk",
@@ -1120,7 +1225,7 @@ class Args:
             required=False,
             help="Remove these trackers when processing default trackers, comma separated (--trackers-remove blu,bhd)",
         )
-        rtk_action.completer = _tracker_completer
+        _set_completer(rtk_action, _tracker_completer)
         parser.add_argument(
             "-tpc",
             "--trackers-pass",
@@ -1211,7 +1316,7 @@ class Args:
             dest="usenet_episodes_only",
             default=None,
         )
-        episodes_only_action.completer = _tracker_completer
+        _set_completer(episodes_only_action, _tracker_completer)
         parser.add_argument(
             "--archive-password",
             nargs=1,
@@ -1227,7 +1332,9 @@ class Args:
         parsed_args: dict[str, Any] = vars(parsed_args_ns)
         # console.print(args)
 
-        if any(str(value).strip().lower() == "help" for value in parsed_args.get("answer") or []):
+        raw_answer: object = parsed_args.get("answer")
+        answer_list: Sequence[object] = cast(Sequence[object], raw_answer) if isinstance(raw_answer, Sequence) and not isinstance(raw_answer, (str, bytes)) else ()
+        if any(str(value).strip().lower() == "help" for value in answer_list):
             from src.manual_questions import answer_help
 
             logger.info(answer_help(), extra={"markup": False})
@@ -1256,6 +1363,7 @@ class Args:
 
         if meta.tmdb_manual is not None or meta.imdb_manual is not None:
             meta.tmdb_manual = meta.tmdb_id = meta.tmdb = meta.imdb_id = meta.imdb = None
+            meta.tmdb_manual_category = ""
         # An ASIN correction replaces a carried product URL. Explicit URLs in
         # this invocation are still checked for conflicts below.
         if parsed_args.get("book_asin") and not parsed_args.get("audible_url") and meta.audible_url:
@@ -1267,10 +1375,10 @@ class Args:
             if carried_asin != new_asin:
                 meta.audible_url = ""
         for key in parsed_args:
-            value = parsed_args[key]
+            value: object = parsed_args[key]
             if value not in (None, []):
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     value2 = self.list_to_string(value_list)
                     if key == "manual_type":
                         meta.manual_type = value2.upper().replace("-", "")
@@ -1316,7 +1424,10 @@ class Args:
                     elif key == "manual_date":
                         meta.manual_date = value2
                     elif key == "tmdb_manual":
-                        meta.category, meta.tmdb_manual = self.parse_tmdb_id(value2, meta.category)
+                        tmdb_category, meta.tmdb_manual = self.parse_tmdb_id(value2, None)
+                        meta.tmdb_manual_category = tmdb_category
+                        if tmdb_category:
+                            meta.category = tmdb_category
                     elif key == "tracker_id":
                         for tracker_id_value in value_list:
                             tracker_name, torrent_id = self.parse_tracker_id(tracker_id_value)
@@ -1371,7 +1482,7 @@ class Args:
                     meta[key] = value
             if key == "site_upload":
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1:
                         meta[key] = (value_list[0]).upper()  # Extract the tracker acronym and normalize it
                     elif value_list:
@@ -1379,12 +1490,12 @@ class Args:
                     else:
                         meta[key] = None
                 elif value is not None:
-                    meta[key] = (value).upper()
+                    meta[key] = str(value).upper()
                 else:
                     meta[key] = None
             if key == "manual_year":
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1 and value_list[0] != "":
                         try:
                             meta[key] = int(value_list[0])
@@ -1401,7 +1512,7 @@ class Args:
                     meta[key] = 0
             if key in ("manual_edition"):
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1:
                         meta[key] = value_list[0]
                     else:
@@ -1410,7 +1521,7 @@ class Args:
                     meta[key] = value
             if key in ("manual_dvds"):
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1:
                         meta[key] = value_list[0]
                     elif value_list:
@@ -1423,7 +1534,7 @@ class Args:
                     meta[key] = ""
             if key == "dupe_size_difference_tolerance":
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1 and value_list[0] != "":
                         try:
                             meta[key] = float(value_list[0])
@@ -1440,7 +1551,7 @@ class Args:
                     meta[key] = None
             if key in ("freeleech", "freeleech_until", "double_upload_until"):
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1 and value_list[0] != "":
                         try:
                             parsed_int = int(value_list[0])
@@ -1461,7 +1572,7 @@ class Args:
                 meta[key] = ""
             if key in ["tvmaze_manual"]:
                 if isinstance(value, list):
-                    value_list = [str(item) for item in value]
+                    value_list = _to_str_list(value)
                     if len(value_list) == 1:
                         meta[key] = value_list[0]
                     else:
@@ -1472,24 +1583,26 @@ class Args:
                 if value:
                     aliases = self.tracker_cli_aliases(parser)
                     # Extract from list if it's a single-item list (from nargs=1)
+                    tracker_value: object
                     if isinstance(value, list):
-                        value_list = value
-                        tracker_value: Any = value_list[0] if len(value_list) == 1 else value_list
+                        raw_tracker_list: list[object] = cast(list[object], value)
+                        tracker_value = raw_tracker_list[0] if len(raw_tracker_list) == 1 else raw_tracker_list
                     else:
                         tracker_value = value
 
                     if isinstance(tracker_value, str):
-                        tracker_value = tracker_value.strip("\"'")
+                        clean_tracker = tracker_value.strip("\"'")
 
                         # Split by comma if present
-                        if "," in tracker_value:
-                            meta[key] = [(t).upper() for t in tracker_value.split(",")]
+                        if "," in clean_tracker:
+                            meta[key] = [(t).upper() for t in clean_tracker.split(",")]
                         else:
-                            meta[key] = [(tracker_value).upper()]
+                            meta[key] = [(clean_tracker).upper()]
                     elif isinstance(tracker_value, list):
                         # Handle list of strings
                         expanded: list[str] = []
-                        for t in tracker_value:
+                        tracker_sublist: list[object] = cast(list[object], tracker_value)
+                        for t in tracker_sublist:
                             t_str = str(t)
                             if "," in t_str:
                                 expanded.extend([(x).upper() for x in t_str.split(",")])
@@ -1541,8 +1654,8 @@ class Args:
         Maps ``book_author`` / ``book_title`` to the ``author`` / ``title`` keys
         expected by trackers like CAPYBARABR.  Maps ``book_isbn`` to ``isbn``.
         Resolves the ``book_language`` value via
-        *langcodes* so both a human-readable name and the ISO 639-3 code are stored.
-        Falls back gracefully when *langcodes* is unavailable or the code is unknown.
+        *langcodes* and *language_names* so both a human-readable name and the
+        ISO 639-3 code are stored. Falls back gracefully when the code is unknown.
         """
         book_overview_arg = meta.manual_overview or meta.book_overview or meta.overview
         if book_overview_arg not in (None, "", []):
@@ -1606,10 +1719,12 @@ class Args:
             try:
                 import langcodes
 
+                from src import language_names
+
                 # Try get() first (ISO 639-1/3 codes like "pt", "por")
                 try:
                     lc = langcodes.get(raw_lang.lower())
-                    full_name = lc.display_name("en") or raw_lang.title()
+                    full_name = language_names.display_name(lc, "en") or raw_lang.title()
                     alpha3 = lc.to_alpha3() or ""
                     if full_name and full_name.lower() != raw_lang.lower():
                         meta.book_language = full_name
@@ -1618,8 +1733,8 @@ class Args:
                         raise LookupError("no display name change")
                 except Exception:
                     # Fall back to find() for natural language names ("Portuguese")
-                    lc = langcodes.find(raw_lang)
-                    meta.book_language = lc.display_name("en") or raw_lang.title()
+                    lc = language_names.find(raw_lang)
+                    meta.book_language = language_names.display_name(lc, "en") or raw_lang.title()
                     meta.book_language_iso = lc.to_alpha3() or ""
             except Exception:
                 meta.book_language = raw_lang.title()
@@ -1664,6 +1779,8 @@ class Args:
                 "xone": "XONE",
                 "xsx": "XSX",
                 "switch": "SWITCH",
+                "switch2": "SWITCH2",
+                "ns2": "SWITCH2",
                 "3ds": "3DS",
                 "nds": "NDS",
                 "ds": "NDS",
@@ -1740,35 +1857,5 @@ class Args:
         return tracker_name, id_value
 
     def parse_tmdb_id(self, id_str: str, category: str | None) -> tuple[str, int]:
-        if category is None:
-            category = ""
-        parsed_id: str = id_str.lower().strip()
-        if parsed_id.startswith("http"):
-            parsed = urllib.parse.urlparse(parsed_id)
-            path = parsed.path.strip("/")
-
-            if "/" in path:
-                parts = path.split("/")
-                if len(parts) >= 2:
-                    type_part = parts[-2]
-                    id_part = parts[-1]
-
-                    if type_part == "tv":
-                        category = "TV"
-                    elif type_part == "movie":
-                        category = "MOVIE"
-
-                    parsed_id = id_part
-
-        if parsed_id.startswith("tv"):
-            parsed_id = parsed_id.split("/")[1]
-            category = "TV"
-        elif parsed_id.startswith("movie"):
-            parsed_id = parsed_id.split("/")[1]
-            category = "MOVIE"
-        else:
-            parsed_id = parsed_id
-
-        parsed_id_int = int(parsed_id) if parsed_id.isdigit() else 0
-
-        return category, parsed_id_int
+        parsed_category, parsed_id = parse_tmdb_reference(id_str)
+        return parsed_category or category or "", parsed_id

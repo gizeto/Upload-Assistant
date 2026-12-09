@@ -7,7 +7,7 @@ import platform
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, TypeIs, cast
 from urllib.parse import urlparse
 
 import aiofiles
@@ -18,15 +18,17 @@ from rich.markup import escape
 
 from src import payload_preview, webui_events
 from src.bbcode import BBCODE
-from src.cogs.redaction import PathAwareEncoder, Redaction
+from src.cogs.redaction import Redaction
 from src.console import logger, prompt_in_thread
 from src.cookie_auth import CookieValidator
 from src.exceptions import *  # noqa F403
 from src.exceptions import UploadError
-from src.manual_input import Question, ask, choices_from
+from src.manual_input import Question, ask, choices_from, has_answer, is_interactive
 from src.mediainfo import MediaInfo
 from src.meta import Meta
-from src.rehostimages import ImageHostPolicy, RehostImagesManager
+from src.meta_file import write_meta_file
+from src.rehostimages import ImageHostPolicy, RehostImagesManager, _image_host
+from src.release_locks import release_image_lock
 from src.screenshot_manifest import files as manifest_files
 from src.takescreens import TakeScreensManager
 from src.temp_paths import artwork_dir
@@ -34,6 +36,15 @@ from src.torrent_policy import PASSTHEPOPCORN_POLICY
 from src.tracker_images import get_tracker_image_collection
 from src.trackers.common import Common
 from src.uploadscreens import UploadScreensManager
+
+
+def _is_str_dict(val: object) -> TypeIs[dict[str, object]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeIs[list[object]]:
+    return isinstance(val, list)
+
 
 TRUMPABLE_LABELS = {
     "hc_full": "English Hardcoded Subs (Full)",
@@ -90,7 +101,7 @@ class PassThePopcorn:
         "LAMA",
         "WORLD",
     )
-    approved_image_hosts = ("pixhost", "imgbb", "onlyimage", "ptscreens", "passtheimage")
+    approved_image_hosts: tuple[str, ...] = ("pixhost", "imgbb", "onlyimage", "ptscreens", "passtheimage")
     image_host_policy = ImageHostPolicy(
         {
             "pixhost.to": "pixhost",
@@ -144,7 +155,9 @@ class PassThePopcorn:
         ("Ukrainian", "ukr", "uk"): 34,
         ("Vietnamese", "vie", "vi"): 25,
     }
-    supported_categories = ("MOVIE",)
+    # TV (Miniseries, Anthology Series, ...) is allowed only with staff approval.
+    supported_categories = ("MOVIE", "TV")
+    staff_approval_key = "passthepopcorn.staff_approval"
     torrent_policy = PASSTHEPOPCORN_POLICY
     tracker_urls = ("passthepopcorn.me",)
 
@@ -196,7 +209,44 @@ class PassThePopcorn:
             logger.info(f"{self.tracker}: [red]Failed to extract passkey from PassThePopcorn announce URL. Skipping upload.[/red]")
             return False
 
+        if meta.category == "TV":
+            logger.info(
+                f"{self.tracker}: [yellow]TV uploads (Miniseries, Anthology Series, ...) require staff approval. A link to the approval is asked before upload.[/yellow]"
+            )
+            if not is_interactive(meta) and not has_answer(meta, self.staff_approval_key):
+                logger.info(f"{self.tracker}: [yellow]Unattended mode: pass --answer {self.staff_approval_key}=<link> to upload TV content. Skipping upload.[/yellow]")
+                return False
+
         return True
+
+    @staticmethod
+    def _validate_approval_link(link: str) -> str | None:
+        parsed = urlparse(link)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or re.search(r"[\s\[\]]", link):
+            return "Enter a full http(s) link to where the staff approval was given"
+        return None
+
+    async def get_staff_approval_link(self, meta: Meta) -> str:
+        """Ask where staff approved this TV upload; uploading is refused without it."""
+        link = await ask(
+            meta,
+            Question(
+                key=self.staff_approval_key,
+                kind="text",
+                prompt="TV uploads need staff approval. Enter the link where approval was given",
+                title="Staff approval",
+                hint="PassThePopcorn allows TV content (Miniseries, Anthology Series, ...) only with staff approval. The link is added to the top of the description.",
+                placeholder="https://passthepopcorn.me/",
+                summary={"Tracker": self.tracker, "Release": meta.name or meta.title, "Staff approval": ""},
+                focus="Staff approval",
+                tracker=self.tracker,
+                validate=self._validate_approval_link,
+            ),
+        )
+        if not link:
+            meta.skipping = self.tracker
+            raise UploadError(f"{self.tracker}: TV uploads require a link to the staff approval.")
+        return str(link)
 
     async def get_ptp_id_imdb(
         self,
@@ -204,14 +254,14 @@ class PassThePopcorn:
         _search_file_folder: str,
         _meta: dict[str, Any],
     ) -> tuple[int | None, int | str | None, str | None]:
-        headers = {
+        headers: dict[str, str] = {
             "ApiUser": self.api_user,
             "ApiKey": self.api_key,
             "User-Agent": self.user_agent,
         }
         url = f"{self.base_url}/torrents.php"
         search_value = search_term or _search_file_folder
-        params = {
+        params: dict[str, str] = {
             "searchstr": search_value,
             "json": "noredirect",
         }
@@ -261,8 +311,8 @@ class PassThePopcorn:
             return None, None, None
 
     async def get_imdb_from_torrent_id(self, ptp_torrent_id: int | str) -> tuple[int | None, str | None]:
-        params = {"torrentid": ptp_torrent_id, "json": "noredirect"}
-        headers = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
+        params: dict[str, Any] = {"torrentid": ptp_torrent_id, "json": "noredirect"}
+        headers: dict[str, str] = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
         url = f"{self.base_url}/torrents.php"
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
             response = await client.get(url, params=params, headers=headers)
@@ -287,8 +337,8 @@ class PassThePopcorn:
             return None, None
 
     async def get_ptp_description(self, ptp_torrent_id: int | str, meta: Meta, is_disc: str) -> list[Any]:
-        params = {"id": ptp_torrent_id, "action": "get_description"}
-        headers = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
+        params: dict[str, Any] = {"id": ptp_torrent_id, "action": "get_description"}
+        headers: dict[str, str] = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
         url = f"{self.base_url}/torrents.php"
         logger.info(f"{self.tracker}: [yellow]Requesting description from {url} with ID {ptp_torrent_id}")
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -339,11 +389,11 @@ class PassThePopcorn:
         return imagelist if meta.keep_images else []
 
     async def get_group_by_imdb(self, imdb: int | str) -> str | None:
-        params = {
+        params: dict[str, Any] = {
             "imdb": imdb,
             "json": "noredirect",
         }
-        headers = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
+        headers: dict[str, str] = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
         url = f"{self.base_url}/torrents.php"
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
             response = await client.get(url=url, headers=headers, params=params)
@@ -429,13 +479,13 @@ class PassThePopcorn:
         return None
 
     async def get_torrent_info(self, imdb: int | str, meta: Meta) -> dict[str, Any]:
-        params = {"imdb": imdb, "action": "torrent_info", "fast": 1}
-        headers = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
+        params: dict[str, Any] = {"imdb": imdb, "action": "torrent_info", "fast": 1}
+        headers: dict[str, str] = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
         url = f"{self.base_url}/ajax.php"
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
             response = await client.get(url=url, params=params, headers=headers)
         await asyncio.sleep(1)
-        tinfo = {}
+        tinfo: dict[str, Any] = {}
         with contextlib.suppress(Exception):
             response = response.json()
             # console.print(f"[blue]Raw info API Response: {response}[/blue]")
@@ -447,7 +497,7 @@ class PassThePopcorn:
         return tinfo
 
     async def get_torrent_info_tmdb(self, meta: Meta) -> dict[str, Any]:
-        tinfo = {
+        tinfo: dict[str, Any] = {
             "title": meta.title,
             "year": meta.year,
             "album_desc": meta.overview,
@@ -495,11 +545,12 @@ class PassThePopcorn:
             "western",
         ]
 
-        check_against_list = check_against if isinstance(check_against, list) else [check_against]
+        check_against_list: list[object] = list(check_against) if isinstance(check_against, (list, tuple)) else [check_against]
         normalized_check_against: list[str] = []
         for item in check_against_list:
-            if isinstance(item, list):
-                normalized_check_against.extend(x.lower().replace(" ", "").replace("-", "") for x in item if isinstance(x, str) and x.strip())
+            if isinstance(item, (list, tuple)):
+                item_seq: list[object] = list(item)
+                normalized_check_against.extend(str(x).lower().replace(" ", "").replace("-", "") for x in item_seq if isinstance(x, str) and x.strip())
             elif isinstance(item, str) and item.strip():
                 normalized_check_against.extend(x.strip().lower().replace(" ", "").replace("-", "") for x in item.split(",") if x.strip())
         for each in ptp_tags:
@@ -520,12 +571,12 @@ class PassThePopcorn:
             quality = "Ultra High Definition"
 
         # Prepare request parameters and headers
-        params = {
+        params: dict[str, Any] = {
             "id": group_id,
             "json": "1",
             "jsontrumpable": "1",
         }
-        headers = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
+        headers: dict[str, str] = {"ApiUser": self.api_user, "ApiKey": self.api_key, "User-Agent": self.user_agent}
         url = f"{self.base_url}/torrents.php"
 
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
@@ -557,7 +608,7 @@ class PassThePopcorn:
         if not selected_host:
             return False
         hostname = (urlparse(image_url).hostname or "").lower()
-        host_aliases = {
+        host_aliases: dict[str, tuple[str, ...]] = {
             "imgbb": ("ibb.co", "imgbb.com"),
             "imgbox": ("imgbox.com",),
             "pixhost": ("pixhost.to",),
@@ -600,15 +651,17 @@ class PassThePopcorn:
             poster_path = tmp_dir / f"PTP_POSTER{self._poster_extension(image_url, response.headers.get('content-type', ''))}"
             await asyncio.to_thread(poster_path.write_bytes, response.content)
 
-            original_imghost = meta.imghost
-            meta.imghost = selected_host
-            try:
-                uploaded_images, _ = await self.uploadscreens_manager.upload_screens(meta, 1, 1, 0, 1, [str(poster_path)], {})
-            finally:
-                if original_imghost is None:
-                    meta.pop("imghost", None)
-                else:
-                    meta.imghost = original_imghost
+            # The host switch is visible to every tracker sharing this meta.
+            async with release_image_lock(meta):
+                original_imghost = meta.imghost
+                meta.imghost = selected_host
+                try:
+                    uploaded_images, _ = await self.uploadscreens_manager.upload_screens(meta, 1, 1, 0, 1, [str(poster_path)], {})
+                finally:
+                    if original_imghost is None:
+                        meta.pop("imghost", None)
+                    else:
+                        meta.imghost = original_imghost
 
             if uploaded_images:
                 uploaded_url = uploaded_images[0].get("raw_url") or uploaded_images[0].get("img_url")
@@ -622,12 +675,13 @@ class PassThePopcorn:
     async def get_type(self, imdb_info: dict[str, Any], meta: Meta) -> str | None:
         ptp_type = None
         if imdb_info["type"] is not None:
-            imdb_type = imdb_info.get("type", "movie").lower()
-            if imdb_type in ("movie", "tv movie", "tvmovie"):
+            # IMDb title types come as ids such as "tvMovie" or "tvMiniSeries".
+            imdb_type = str(imdb_info.get("type", "movie")).lower().replace(" ", "")
+            if imdb_type in ("movie", "tvmovie"):
                 ptp_type = "Feature Film" if int(imdb_info.get("runtime", "60")) >= 45 or int(imdb_info.get("runtime", "60")) == 0 else "Short Film"
             if imdb_type == "short":
                 ptp_type = "Short Film"
-            elif imdb_type == "tv mini series":
+            elif imdb_type == "tvminiseries":
                 ptp_type = "Miniseries"
             elif imdb_type == "comedy":
                 ptp_type = "Stand-up Comedy"
@@ -731,19 +785,26 @@ class PassThePopcorn:
         if meta.is_disc != "BDMV":
             mi = meta.mediainfo
             if meta.is_disc == "DVD":
-                mi = json.loads(MediaInfo.parse(meta.discs[0]["ifo"], output="JSON"))
-            for track in mi["media"]["track"]:
-                if track["@type"] == "Text":
-                    language = track.get("Language_String2", track.get("Language"))
-                    if language == "en":
-                        if track.get("Forced", "") == "Yes":
-                            language = "en (Forced)"
-                        title = track.get("Title", "")
-                        if isinstance(title, str) and "intertitles" in title.lower():
-                            language = "en (Intertitles)"
-                    for lang, sub_id in sub_lang_map.items():
-                        if language in lang and sub_id not in sub_langs:
-                            sub_langs.append(sub_id)
+                raw_ifo = meta.discs[0]["ifo"] if meta.discs and isinstance(meta.discs[0], dict) else ""
+                parsed_mi = MediaInfo.parse(raw_ifo, output="JSON")
+                mi = json.loads(str(parsed_mi))
+            if _is_str_dict(mi) and "media" in mi:
+                media_dict = mi.get("media")
+                if _is_str_dict(media_dict):
+                    raw_tracks = media_dict.get("track")
+                    tracks_list: list[object] = raw_tracks if _is_obj_list(raw_tracks) else [raw_tracks] if _is_str_dict(raw_tracks) else []
+                    for track in tracks_list:
+                        if _is_str_dict(track) and track.get("@type") == "Text":
+                            language = track.get("Language_String2") or track.get("Language")
+                            if language == "en":
+                                if track.get("Forced", "") == "Yes":
+                                    language = "en (Forced)"
+                                title = track.get("Title", "")
+                                if isinstance(title, str) and "intertitles" in title.lower():
+                                    language = "en (Intertitles)"
+                            for lang, sub_id in sub_lang_map.items():
+                                if isinstance(language, str) and language in lang and sub_id not in sub_langs:
+                                    sub_langs.append(sub_id)
         else:
             for language in meta.bdinfo["subtitles"]:
                 for lang, sub_id in sub_lang_map.items():
@@ -755,30 +816,28 @@ class PassThePopcorn:
         return sub_langs
 
     async def get_trumpable(self, meta: Meta, sub_langs: list[int]) -> tuple[list[int] | None, list[int]]:
-        trumpable_values = {
+        trumpable_values: dict[str, int | str | None] = {
             "hc_full": 4,
             "hc_forced": 50,
             "no_english_subs": 14,
             "softsubs_mislabeled": None,
             "hc_non_english": "OTHER",
         }
-        opts = (
-            await ask(
-                meta,
-                Question(
-                    key="passthepopcorn.trumpable",
-                    kind="multi_choice",
-                    prompt="Please select any/all applicable options:",
-                    title="Trumpable options",
-                    choices=choices_from(TRUMPABLE_LABELS),
-                    summary={"Tracker": self.tracker, "Release": meta.name or meta.title},
-                    tracker=self.tracker,
-                    unattended="fail",
-                    empty_ok=True,
-                ),
-            )
-            or []
+        raw_opts = await ask(
+            meta,
+            Question(
+                key="passthepopcorn.trumpable",
+                kind="multi_choice",
+                prompt="Please select any/all applicable options:",
+                title="Trumpable options",
+                choices=choices_from(TRUMPABLE_LABELS),
+                summary={"Tracker": self.tracker, "Release": meta.name or meta.title},
+                tracker=self.tracker,
+                unattended="fail",
+                empty_ok=True,
+            ),
         )
+        opts: list[str] = [str(x) for x in raw_opts] if _is_obj_list(raw_opts) else []
         trumpable_list: list[int] = []
         for opt in opts:
             v = trumpable_values.get(opt)
@@ -937,12 +996,32 @@ class PassThePopcorn:
         menu_images = get_tracker_image_collection(meta, self.tracker, "menu_images")
         return cast(list[dict[str, Any]], [*menu_images, *screenshots])
 
+    def _approved_pack_images(self, meta: Meta, image_key: str, required: int) -> list[dict[str, Any]]:
+        """Return the shared pack images to reuse, or nothing when the group must be regenerated.
+
+        Another tracker may have hosted the pack images first, under its own
+        image-host rules. A group is reused only when enough of its images are
+        on hosts PTP accepts.
+        """
+        raw_images = meta.get(image_key)
+        images = raw_images if _is_obj_list(raw_images) else []
+        mapping = self.image_host_policy.url_host_mapping
+        approved: list[dict[str, Any]] = [
+            dict(image) for image in images if _is_str_dict(image) and _image_host(str(image.get("raw_url", "")), mapping) in self.approved_image_hosts
+        ]
+        return approved if len(approved) >= required else []
+
     def _description_image_limit(self, meta: Meta, screenshot_limit: int) -> int:
         if not meta.is_disc:
             return screenshot_limit
         return screenshot_limit + len(get_tracker_image_collection(meta, self.tracker, "menu_images"))
 
-    async def edit_desc(self, meta: Meta) -> None:
+    async def edit_desc(self, meta: Meta, staff_approval_link: str = "") -> None:
+        # Pack images are shared with the trackers uploading at the same time.
+        async with release_image_lock(meta):
+            await self._write_description(meta, staff_approval_link)
+
+    async def _write_description(self, meta: Meta, staff_approval_link: str = "") -> None:
         from src.description_review import get_base_description
 
         base = get_base_description(meta)
@@ -1025,6 +1104,8 @@ class PassThePopcorn:
                 logger.warning(f"{self.tracker}: [yellow]Warning: Could not load pack image data: {e!s}[/yellow]")
 
         desc = io.StringIO()
+        if staff_approval_link:
+            desc.write(f"[quote]Uploaded with staff approval: [url]{staff_approval_link}[/url][/quote]\n\n")
         discs = cast(list[dict[str, Any]], meta.discs)
         filelist = cast(list[str], meta.filelist)
 
@@ -1092,12 +1173,12 @@ class PassThePopcorn:
                                     {"img_url": str(img.get("img_url", "")), "raw_url": str(img.get("raw_url", "")), "web_url": str(img.get("web_url", ""))}
                                 )
 
-                    if meta.get(new_images_key):
+                    if approved_images := self._approved_pack_images(meta, new_images_key, multi_screens):
                         desc.write(f"\n[b]{edition}[/b]\n\n")
                         # Use the summary corresponding to the current bdinfo
                         desc.write(f"[mediainfo]{summary}[/mediainfo]\n\n")
                         logger.debug(f"{self.tracker}: [yellow]Using original uploaded images for first disc")
-                        for img in meta[new_images_key]:
+                        for img in approved_images:
                             raw_url = str(img.get("raw_url", ""))
                             desc.write(f"[img]{raw_url}[/img]\n")
                     else:
@@ -1112,7 +1193,7 @@ class PassThePopcorn:
                         uploaded_images: list[dict[str, Any]] = []
                         if new_screens and not meta.skip_imghost_upload:
                             uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
-                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=self.approved_image_hosts
+                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=list(self.approved_image_hosts)
                             )
                             if uploaded_images and not meta.skip_imghost_upload:
                                 await self.save_image_links(meta, new_images_key, uploaded_images)
@@ -1125,9 +1206,7 @@ class PassThePopcorn:
                                 raw_url = str(img.get("raw_url", ""))
                                 desc.write(f"[img]{raw_url}[/img]\n")
 
-                        meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                        async with aiofiles.open(meta_filename, "w", encoding="utf-8") as f:
-                            await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                        await write_meta_file(meta)
 
         # Handle multiple discs case
         elif len(discs) > 1:
@@ -1171,8 +1250,8 @@ class PassThePopcorn:
                                     meta[new_images_key].append(
                                         {"img_url": str(img.get("img_url", "")), "raw_url": str(img.get("raw_url", "")), "web_url": str(img.get("web_url", ""))}
                                     )
-                        if meta.get(new_images_key):
-                            for img in meta[new_images_key]:
+                        if approved_images := self._approved_pack_images(meta, new_images_key, multi_screens):
+                            for img in approved_images:
                                 raw_url = str(img.get("raw_url", ""))
                                 desc.write(f"[img]{raw_url}[/img]\n")
                             desc.write("\n")
@@ -1185,7 +1264,7 @@ class PassThePopcorn:
                         uploaded_images: list[dict[str, Any]] = []
                         if new_screens and not meta.skip_imghost_upload:
                             uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
-                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=self.approved_image_hosts
+                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=list(self.approved_image_hosts)
                             )
                         if uploaded_images and not meta.skip_imghost_upload:
                             await self.save_image_links(meta, new_images_key, uploaded_images)
@@ -1197,9 +1276,7 @@ class PassThePopcorn:
                                 desc.write(f"[img]{raw_url}[/img]\n")
                             desc.write("\n")
 
-                            meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                            async with aiofiles.open(meta_filename, "w", encoding="utf-8") as f:
-                                await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                            await write_meta_file(meta)
 
                 elif each["type"] == "DVD":
                     if i == 0:
@@ -1231,8 +1308,8 @@ class PassThePopcorn:
                                 meta[new_images_key] = []
                                 for img in saved_images:
                                     meta[new_images_key].append({"img_url": img.get("img_url", ""), "raw_url": img.get("raw_url", ""), "web_url": img.get("web_url", "")})
-                        if meta.get(new_images_key):
-                            for img in meta[new_images_key]:
+                        if approved_images := self._approved_pack_images(meta, new_images_key, multi_screens):
+                            for img in approved_images:
                                 raw_url = img["raw_url"]
                                 desc.write(f"[img]{raw_url}[/img]\n")
                             desc.write("\n")
@@ -1249,7 +1326,7 @@ class PassThePopcorn:
                             uploaded_images: list[dict[str, Any]] = []
                             if new_screens and not meta.skip_imghost_upload:
                                 uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
-                                    meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=self.approved_image_hosts
+                                    meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=list(self.approved_image_hosts)
                                 )
                             if uploaded_images and not meta.skip_imghost_upload:
                                 await self.save_image_links(meta, new_images_key, uploaded_images)
@@ -1259,9 +1336,7 @@ class PassThePopcorn:
                                     desc.write(f"[img]{raw_url}[/img]\n")
                                 desc.write("\n")
 
-                        meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                        async with aiofiles.open(meta_filename, "w", encoding="utf-8") as f:
-                            await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                        await write_meta_file(meta)
 
         # Handle single file case
         elif len(filelist) == 1:
@@ -1340,7 +1415,7 @@ class PassThePopcorn:
                     mi_dump = MediaInfo.parse(file, output="STRING", full=False)
                     temp_mi_path = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/TEMP_PTP_MEDIAINFO.txt"
                     async with aiofiles.open(temp_mi_path, "w", newline="", encoding="utf-8") as f:
-                        await f.write(mi_dump.replace(file, Path(file).name))
+                        await f.write(str(mi_dump).replace(file, Path(file).name))
                     async with aiofiles.open(temp_mi_path, encoding="utf-8") as mi_file:
                         mi_dump = await mi_file.read()
                     desc.write(f"[mediainfo]{mi_dump}[/mediainfo]\n")
@@ -1354,8 +1429,8 @@ class PassThePopcorn:
                             meta[new_images_key] = []
                             for img in saved_images:
                                 meta[new_images_key].append({"img_url": img.get("img_url", ""), "raw_url": img.get("raw_url", ""), "web_url": img.get("web_url", "")})
-                    if meta.get(new_images_key):
-                        for img in meta[new_images_key]:
+                    if approved_images := self._approved_pack_images(meta, new_images_key, multi_screens):
+                        for img in approved_images:
                             raw_url = img["raw_url"]
                             desc.write(f"[img]{raw_url}[/img]\n")
                         desc.write("\n")
@@ -1373,7 +1448,7 @@ class PassThePopcorn:
                         new_screens = [f.name for f in manifest_files(meta.base_dir, meta.uuid, f"FILE_{i}")]
                         if new_screens and not meta.skip_imghost_upload:
                             uploaded_images, _ = await self.uploadscreens_manager.upload_screens(
-                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=self.approved_image_hosts
+                                meta, multi_screens, 1, 0, multi_screens, new_screens, {new_images_key: meta[new_images_key]}, allowed_hosts=list(self.approved_image_hosts)
                             )
                             if uploaded_images and not meta.skip_imghost_upload:
                                 await self.save_image_links(meta, new_images_key, uploaded_images)
@@ -1383,9 +1458,7 @@ class PassThePopcorn:
                                 desc.write(f"[img]{raw_url}[/img]\n")
                             desc.write("\n")
 
-                    meta_filename = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/meta.json"
-                    async with aiofiles.open(meta_filename, "w", encoding="utf-8") as f:
-                        await f.write(json.dumps(meta.to_dict(), indent=4, cls=PathAwareEncoder))
+                    await write_meta_file(meta)
 
         async with aiofiles.open(
             f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/[{self.tracker}]DESCRIPTION.txt",
@@ -1430,7 +1503,7 @@ class PassThePopcorn:
 
         # Add new images to the specific key
         for idx, img in enumerate(image_list):
-            image_entry = {
+            image_entry: dict[str, Any] = {
                 "index": cast(dict[str, Any], keys[image_key]).get("count", 0) + idx,
                 "raw_url": str(img.get("raw_url", "")),
                 "web_url": str(img.get("web_url", "")),
@@ -1486,7 +1559,7 @@ class PassThePopcorn:
         if not passkey_match:
             raise LoginError("Failed to extract passkey from PassThePopcorn announce URL.")  # noqa F405
         pass_key = passkey_match.group(1)
-        data = {
+        data: dict[str, str] = {
             "username": self.username,
             "password": self.password,
             "passkey": pass_key,
@@ -1508,7 +1581,8 @@ class PassThePopcorn:
                         focus="2FA code",
                         hint="Enter your PassThePopcorn 2FA code to log in.",
                     ):
-                        data["TfaCode"] = await prompt_in_thread(cli_ui.ask_string, "2FA Required: Please enter PassThePopcorn 2FA code")
+                        tfa_code = await prompt_in_thread(cli_ui.ask_string, "2FA Required: Please enter PassThePopcorn 2FA code")
+                        data["TfaCode"] = str(tfa_code or "")
                     loginresponse = await client.post(f"{self.base_url}/ajax.php?action=login", data=data, headers=headers)
                     await asyncio.sleep(2)
                     resp = loginresponse.json()
@@ -1555,7 +1629,8 @@ class PassThePopcorn:
         resolution, other_resolution = self.get_resolution(meta)
         desc = ""
         if not preview:
-            await self.edit_desc(meta)
+            staff_approval_link = await self.get_staff_approval_link(meta) if meta.category == "TV" else ""
+            await self.edit_desc(meta, staff_approval_link)
             file_path = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/[{self.tracker}]DESCRIPTION.txt"
             try:
                 Path(file_path).stat()  # Ensures the file is accessible
@@ -1708,7 +1783,7 @@ class PassThePopcorn:
                     meta.skipping = self.tracker
                     raise UploadError(f"{self.tracker}: A cover is required.")
                 cover = await self.rehost_poster_to_selected_host(meta, cover_input)
-            new_data = {
+            new_data: dict[str, object] = {
                 "title": tinfo.get("title", meta.imdb_info.get("title", meta.title)),
                 "year": tinfo.get("year", meta.imdb_info.get("year", meta.year)),
                 "image": cover,
@@ -1834,7 +1909,7 @@ class PassThePopcorn:
             if "AntiCsrfToken" in debug_data:
                 debug_data["AntiCsrfToken"] = "[REDACTED]"
             logger.debug(url)
-            logger.debug(Redaction.redact_private_info(debug_data))
+            logger.debug(Redaction.redact_private_info(debug_data), extra={"markup": False})
             meta.tracker_status[self.tracker]["status_message"] = "Debug mode enabled, not uploading."
             await common.create_torrent_for_upload(meta, f"{self.tracker}" + "_DEBUG", f"{self.tracker}" + "_DEBUG", announce_url="https://fake.tracker")
             return True  # Debug mode - simulated success
@@ -1870,8 +1945,10 @@ class PassThePopcorn:
             return False
 
         # having UA add the torrent link as a comment.
-        if match:
-            meta.tracker_status[self.tracker]["status_message"] = str(response.url)
-            await common.create_torrent_ready_to_seed(meta, self.tracker, self.source_flag, self.announce_url, str(response.url))
-            return True
-        return False
+        group_id, torrent_id = match.groups()
+        torrent_link = f"{self.base_url}/torrents.php?id={group_id}&torrentid={torrent_id}"
+        meta.tracker_status[self.tracker]["status_message"] = torrent_link
+        meta.tracker_status[self.tracker]["torrent_id"] = torrent_id
+        meta.tracker_status[self.tracker]["torrent_link"] = torrent_link
+        await common.create_torrent_ready_to_seed(meta, self.tracker, self.source_flag, self.announce_url, torrent_link)
+        return True

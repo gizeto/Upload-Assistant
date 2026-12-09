@@ -48,7 +48,7 @@ class TorrentLeech:
         self.session.headers.update({"User-Agent": f"Upload Assistant ({platform.system()} {platform.release()})"})
 
     async def get_additional_checks(self, meta: Meta) -> bool:
-        return await self.common.check_and_confirm_adult_media_upload(meta, self.tracker)
+        return await self.common.check_adult_media_allowed(meta, self.tracker)
 
     async def login(self, meta: Meta, force: bool = False) -> bool:
         if self.api_upload and not force:
@@ -412,7 +412,7 @@ class TorrentLeech:
 
         else:
             logger.info(f"{self.tracker}: Request Data:")
-            logger.info(Redaction.redact_private_info(data))
+            logger.info(Redaction.redact_private_info(data), extra={"markup": False})
             await self.common.create_torrent_for_upload(meta, f"{self.tracker}" + "_DEBUG", f"{self.tracker}" + "_DEBUG", announce_url="https://fake.tracker")
             return True  # Debug mode - simulated success
         return False
@@ -458,7 +458,7 @@ class TorrentLeech:
 
         if meta.debug:
             logger.debug(f"{self.tracker}: [cyan]Request Data:")
-            logger.debug(Redaction.redact_private_info(data))
+            logger.debug(Redaction.redact_private_info(data), extra={"markup": False})
             await self.common.create_torrent_for_upload(meta, f"{self.tracker}" + "_DEBUG", f"{self.tracker}" + "_DEBUG", announce_url="https://fake.tracker")
             return True  # Debug mode - simulated success
         try:

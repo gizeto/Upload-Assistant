@@ -14,12 +14,18 @@ _entrypoint_name = Path(sys.argv[0]).stem.lower()
 _is_uploader_entrypoint = __name__ == "__main__" or _entrypoint_name == "ua"
 
 if _is_uploader_entrypoint and "_ARGCOMPLETE" in os.environ:
+    import importlib
+
     from src.args import Args
 
+    _completion_config: dict[str, object] = {"DEFAULT": {"screens": 0}, "TRACKERS": {}}
     try:
-        from data.config import config as _completion_config
+        _cfg_mod = importlib.import_module("data.config")
+        _raw_cfg = getattr(_cfg_mod, "config", None)
+        if isinstance(_raw_cfg, dict):
+            _completion_config = dict(_raw_cfg)
     except ModuleNotFoundError:
-        _completion_config = {"DEFAULT": {"screens": 0}, "TRACKERS": {}}
+        pass
     Args(_completion_config).parse(sys.argv[1:], None)
     sys.exit(0)
 
@@ -73,7 +79,7 @@ import time
 import traceback
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeIs, cast
 from urllib.parse import urljoin, urlparse
 
 from src.check_requirements import check_dependencies
@@ -86,7 +92,7 @@ from rich.markup import escape
 
 from bin.get_ffmpeg import FfmpegBinaryManager
 from bin.get_mkbrr import MkbrrBinaryManager
-from src import webui_events
+from src import notifications, trump_reports, upload_history, webui_events
 from src.add_comparison import ComparisonManager
 from src.app_paths import CODE_DIR, STATE_DIR
 from src.args import Args, cli_argument_catalog, cli_option_choices, read_paths_from_stdin
@@ -105,6 +111,7 @@ from src.dupe_checking import DupeChecker
 from src.dynamic_hdr_plot import dynamic_hdr_plot_enabled, process_dynamic_hdr_plots
 from src.early_tasks import cancel_and_drain_early_artifact_tasks, get_early_artifact_tasks, release_early_artifact_progress, start_early_artifact_tasks
 from src.early_tasks import is_usenet_only as _is_usenet_only
+from src.exceptions import UnsupportedSiteCheckError
 from src.get_desc import gen_desc
 from src.get_name import NameManager
 from src.get_tracker_data import TrackerDataManager
@@ -121,10 +128,12 @@ from src.trackerhandle import process_trackers
 from src.trackers.common import Common
 from src.trackers.GAZELLE.alpharatio import AlphaRatio
 from src.trackers.GAZELLE.passthepopcorn import PassThePopcorn
+from src.trackers.retroflix import bearer_authorization
 from src.trackersetup import TrackerSetup, api_trackers, http_trackers, other_api_trackers, tracker_class_map
-from src.trackerstatus import TrackerStatusManager
+from src.trackerstatus import TrackerStatusManager, run_tracker_checks
 from src.tvdb import close_tvdb
 from src.uphelper import UploadHelper
+from src.upload_schedule import UploadPacer, wait_before_upload
 from src.uploadorder import run_upload_order
 from src.uploadscreens import UploadScreensManager
 from src.webui_paths import is_generated_queue_path, subprocess_roots, validate_argument_paths, validate_subprocess_path, validate_subprocess_queue
@@ -135,6 +144,14 @@ CLI_UI: Any = None
 TORF_Torrent: Any = None
 RICH_HANDLER: Any = cast(Any, _rich_handler)
 TORRENT_CREATOR: Any = cast(Any, TorrentCreator)
+
+
+def _is_str_dict(val: object) -> TypeIs[dict[str, Any]]:
+    return isinstance(val, dict)
+
+
+def _is_obj_list(val: object) -> TypeIs[list[object]]:
+    return isinstance(val, list)
 
 
 def _parse_version_tuple(value: str) -> tuple[int, ...]:
@@ -279,7 +296,7 @@ _config_path = Path(_data_dir) / "config.py"
 from src.book_prep import sanitize_book_author, sanitize_book_language
 from src.meta import Meta
 from src.post_upload_hooks import run_post_upload_hooks
-from src.prep import Prep
+from src.prep import Prep, capture_extra_disc_screenshots
 
 # Enable ANSI colors on Windows
 _use_colors = True
@@ -727,6 +744,9 @@ async def _prompt_game_meta(meta: Meta) -> None:
 
 
 MUSIC_REQUIRED_FIELDS = ("artist", "album", "year", "media", "release_type")
+# Trackers whose music uploads are refused without cover artwork. Others
+# (Orpheus, LST, ...) accept a release without it, so the prompt can be skipped.
+MUSIC_ARTWORK_REQUIRED_TRACKERS = frozenset({"SEEDPOOL"})
 MUSIC_MEDIA_CHOICES = ("CD", "WEB", "Vinyl", "DVD", "BD", "Soundboard", "SACD", "DAT", "Cassette")
 MUSIC_RELEASE_TYPE_CHOICES = (
     "Album",
@@ -749,22 +769,32 @@ MUSIC_RELEASE_TYPE_CHOICES = (
 )
 
 
-def _music_field(meta: Meta, field: str) -> Any:
+def _music_field(meta: Meta, field: str) -> object:
     """Read a normalized release field, falling back to the shared Meta view."""
-    release = meta.music_release if isinstance(meta.music_release, dict) else {}
-    fields = release.get("fields", {}) if isinstance(release.get("fields", {}), dict) else {}
-    entry = fields.get(field, {}) if isinstance(fields.get(field, {}), dict) else {}
-    value = entry.get("value")
-    if value not in (None, ""):
-        return value
-    return {"artist": meta.artist, "album": meta.title, "year": meta.year, "media": meta.source, "cover_url": meta.artwork_url}.get(field, "")
+    release = meta.music_release if _is_str_dict(meta.music_release) else {}
+    fields = release.get("fields") if _is_str_dict(release) else None
+    entry = fields.get(field) if _is_str_dict(fields) else None
+    if _is_str_dict(entry):
+        value = entry.get("value")
+        if value not in (None, ""):
+            return value
+    fallback_map: dict[str, object] = {
+        "artist": meta.artist,
+        "album": meta.title,
+        "year": meta.year,
+        "media": meta.source,
+        "cover_url": meta.artwork_url,
+    }
+    return fallback_map.get(field, "")
 
 
 def _music_field_source(meta: Meta, field: str) -> str:
-    release = meta.music_release if isinstance(meta.music_release, dict) else {}
-    fields = release.get("fields", {}) if isinstance(release.get("fields", {}), dict) else {}
-    entry = fields.get(field, {}) if isinstance(fields.get(field, {}), dict) else {}
-    return str(entry.get("source", ""))
+    release = meta.music_release if _is_str_dict(meta.music_release) else {}
+    fields = release.get("fields") if _is_str_dict(release) else None
+    entry = fields.get(field) if _is_str_dict(fields) else None
+    if _is_str_dict(entry):
+        return str(entry.get("source") or "")
+    return ""
 
 
 def _set_music_field(meta: Meta, field: str, value: str | int, *, source: str = "user") -> None:
@@ -868,6 +898,22 @@ def _music_cover_allowed_hosts(trackers: Iterable[Any]) -> list[str] | None:
     return sorted(approved_hosts) if approved_hosts is not None else None
 
 
+async def _save_music_cover_url(meta: Meta) -> bool:
+    """Download meta.artwork_url to a local cover file and point meta.artwork_path at it."""
+    content = await asyncio.to_thread(_download_music_cover, meta.artwork_url)
+    if content is None:
+        return False
+    artwork_path = artwork_dir(meta.base_dir, str(meta.uuid)) / "music_cover.jpg"
+    try:
+        artwork_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(artwork_path.write_bytes, content)
+    except OSError as error:
+        logger.warning(f"[yellow]MUSIC: could not save downloaded artwork: {error}[/yellow]")
+        return False
+    meta.artwork_path = str(artwork_path)
+    return True
+
+
 async def _host_music_cover(meta: Meta, uploadscreens_manager: UploadScreensManager, allowed_hosts: list[str] | None = None) -> None:
     """Host MUSIC artwork and publish it through the shared artwork API."""
     if meta.debug:
@@ -880,31 +926,21 @@ async def _host_music_cover(meta: Meta, uploadscreens_manager: UploadScreensMana
     cache_path = Path(meta.base_dir) / "tmp" / str(meta.uuid) / "covers.json"
     try:
         if cache_path.is_file():
-            cached = json.loads(await asyncio.to_thread(cache_path.read_text, encoding="utf-8"))
-            cached_cover = cached[0] if isinstance(cached, list) and cached else {}
-            cached_url = cached_cover.get("raw_url", "") if isinstance(cached_cover, dict) else ""
+            cached: object = json.loads(await asyncio.to_thread(cache_path.read_text, encoding="utf-8"))
+            cached_cover = cached[0] if _is_obj_list(cached) and cached else None
+            cached_url = str(cached_cover.get("raw_url", "")) if _is_str_dict(cached_cover) else ""
             if _is_http_url(cached_url):
                 meta.artwork_url = str(cached_url)
-                meta.hosted_artwork = cached
+                if _is_obj_list(cached):
+                    meta.hosted_artwork = [d for d in cached if isinstance(d, dict)]
                 _set_music_field(meta, "cover_url", meta.artwork_url, source="external")
                 return
     except (OSError, ValueError, TypeError) as error:
         logger.debug(f"[yellow]MUSIC: ignored unusable artwork cache: {error}[/yellow]")
 
+    if not Path(str(meta.artwork_path or "")).is_file() and _is_http_url(meta.artwork_url) and not await _save_music_cover_url(meta):
+        return
     artwork_path = Path(str(meta.artwork_path or ""))
-    if not artwork_path.is_file() and _is_http_url(meta.artwork_url):
-        artwork_path = artwork_dir(meta.base_dir, str(meta.uuid)) / "music_cover.jpg"
-        content = await asyncio.to_thread(_download_music_cover, meta.artwork_url)
-        if content is None:
-            return
-
-        try:
-            artwork_path.parent.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(artwork_path.write_bytes, content)
-            meta.artwork_path = str(artwork_path)
-        except OSError as error:
-            logger.warning(f"[yellow]MUSIC: could not save downloaded artwork for image hosting: {error}[/yellow]")
-            return
     if not is_valid_cover_image(artwork_path):
         logger.warning("[yellow]MUSIC: local artwork is not a valid supported image.[/yellow]")
         return
@@ -964,8 +1000,9 @@ def _music_field_prompt(meta: Meta, field: str, *, hint: str = "", placeholder: 
     summary["Artwork"] = summary["Artwork"] or meta.artwork_path
     current = str(_music_field(meta, field) or "")
     actions: list[tuple[str, str]] = [("", f"Keep {current}" if current else "Skip")] if keep else []
-    field_conflicts = meta.music_release.get("conflicts", {}) if conflicts and isinstance(meta.music_release, dict) else {}
-    candidates = [str(value) for value in (field_conflicts.get(field) or [] if isinstance(field_conflicts, dict) else [])]
+    field_conflicts = meta.music_release.get("conflicts") if conflicts and _is_str_dict(meta.music_release) else None
+    raw_candidates = field_conflicts.get(field) if _is_str_dict(field_conflicts) else None
+    candidates = [str(value) for value in raw_candidates] if _is_obj_list(raw_candidates) else []
     if field in {"year", "edition_year"}:
         candidates = [value for value in candidates if re.fullmatch(r"\d{4}", value)]
     offered = [value for value in dict.fromkeys(candidates) if value and value != current]
@@ -1007,6 +1044,10 @@ def _game_field_prompt(meta: Meta, focus: str, *, hint: str = "", placeholder: s
     return webui_events.field_prompt("Game", summary, focus=focus, hint=hint, actions=[("", "Skip")] if skip else [], placeholder=placeholder)
 
 
+def _music_artwork_required(meta: Meta) -> bool:
+    return any(str(tracker).upper() in MUSIC_ARTWORK_REQUIRED_TRACKERS for tracker in meta.trackers)
+
+
 async def _prompt_music_meta(meta: Meta) -> None:
     """Ask for minimum Orpheus music metadata, never technical stream fields."""
     required = list(MUSIC_REQUIRED_FIELDS)
@@ -1015,27 +1056,42 @@ async def _prompt_music_meta(meta: Meta) -> None:
         for field in required
         if (field == "cover_url" and not _is_http_url(_music_field(meta, field))) or (field != "cover_url" and not str(_music_field(meta, field) or "").strip())
     ]
-    has_artwork = bool(is_valid_cover_image(meta.artwork_path) or (_is_http_url(meta.artwork_url) or _is_http_url(_music_field(meta, "cover_url"))))
+    artwork_required = _music_artwork_required(meta)
+    if artwork_required and not is_valid_cover_image(meta.artwork_path):
+        # Trackers that require artwork check a local cover before the image host runs, so fetch a known URL now.
+        cover_url = meta.artwork_url if _is_http_url(meta.artwork_url) else _music_field(meta, "cover_url")
+        if _is_http_url(cover_url):
+            meta.artwork_url = str(cover_url)
+            await _save_music_cover_url(meta)
+        has_artwork = is_valid_cover_image(meta.artwork_path)
+    else:
+        has_artwork = bool(is_valid_cover_image(meta.artwork_path) or (_is_http_url(meta.artwork_url) or _is_http_url(_music_field(meta, "cover_url"))))
     if not has_artwork and "artwork" not in missing:
         missing.append("artwork")
 
-    conflicts = meta.music_release.get("conflicts", {}) if isinstance(meta.music_release, dict) else {}
+    conflicts = meta.music_release.get("conflicts") if _is_str_dict(meta.music_release) else None
     contextual: list[str] = []
-    if isinstance(conflicts, dict) and conflicts.get("year") and "year" not in missing:
-        contextual.append("year")
-    if (isinstance(conflicts, dict) and conflicts.get("edition_year") and "edition_year" not in missing) or (
-        _music_field(meta, "edition") and (not _music_field(meta, "edition_year") or _music_field_source(meta, "edition_year") == "file_tag")
-    ):
+    if _is_str_dict(conflicts):
+        if conflicts.get("year") and "year" not in missing:
+            contextual.append("year")
+        if (conflicts.get("edition_year") and "edition_year" not in missing) or (
+            _music_field(meta, "edition") and (not _music_field(meta, "edition_year") or _music_field_source(meta, "edition_year") == "file_tag")
+        ):
+            contextual.append("edition_year")
+        if conflicts.get("artist"):
+            contextual.append("artist")
+    elif _music_field(meta, "edition") and (not _music_field(meta, "edition_year") or _music_field_source(meta, "edition_year") == "file_tag"):
         contextual.append("edition_year")
-    if isinstance(conflicts, dict) and conflicts.get("artist"):
-        contextual.append("artist")
     fields_to_prompt = list(dict.fromkeys([*missing, *contextual]))
     if not fields_to_prompt:
         return
     if meta.unattended:
-        logger.info(
-            f"[yellow]MUSIC upload: metadata requiring confirmation: {', '.join(fields_to_prompt)}. The tracker upload will be skipped until required values are supplied.[/yellow]"
-        )
+        # Optional artwork does not hold the upload back.
+        blocking = [field for field in fields_to_prompt if field != "artwork" or artwork_required]
+        if blocking:
+            logger.info(
+                f"[yellow]MUSIC upload: metadata requiring confirmation: {', '.join(blocking)}. The tracker upload will be skipped until required values are supplied.[/yellow]"
+            )
         return
 
     logger.info("\n[bold yellow]MUSIC metadata required or requiring confirmation:[/bold yellow]")
@@ -1078,16 +1134,24 @@ async def _prompt_music_meta(meta: Meta) -> None:
                     changed = True
             elif field in ("artwork", "cover_url"):
                 while True:
+                    hint = "Artwork is required" if artwork_required else "Artwork is optional for the selected trackers"
                     with _music_field_prompt(
-                        meta, "cover_url", hint="Artwork is required: a local image path or a public image URL.", placeholder="Image path or https:// URL", keep=False
+                        meta, "cover_url", hint=f"{hint}: a local image path or a public image URL.", placeholder="Image path or https:// URL", keep=not artwork_required
                     ):
-                        value = (CLI_UI.ask_string("Enter path to cover artwork image (or public image URL) for MUSIC: ") or "").strip()
+                        skip_note = "" if artwork_required else " (leave blank to skip)"
+                        value = (CLI_UI.ask_string(f"Enter path to cover artwork image (or public image URL) for MUSIC{skip_note}: ") or "").strip()
+                    if not value and not artwork_required:
+                        break
                     if not value:
-                        logger.info("[red]Artwork is required for MUSIC uploads. Please enter a valid file path or image URL.[/red]")
+                        required_by = ", ".join(sorted({str(tracker).upper() for tracker in meta.trackers} & MUSIC_ARTWORK_REQUIRED_TRACKERS))
+                        logger.info(f"[red]Artwork is required for MUSIC uploads to {required_by}. Please enter a valid file path or image URL.[/red]")
                         continue
                     if _is_http_url(value):
-                        _set_music_field(meta, "cover_url", value)
                         meta.artwork_url = value
+                        if artwork_required and not (await _save_music_cover_url(meta) and is_valid_cover_image(meta.artwork_path)):
+                            logger.info("[red]Could not download a valid image from that URL. Please try another file path or image URL.[/red]")
+                            continue
+                        _set_music_field(meta, "cover_url", value)
                         changed = True
                         break
                     path_obj = Path(value).expanduser()
@@ -1279,109 +1343,23 @@ def xxx_min_successful_uploads(meta: Meta, min_successful_uploads: int) -> int:
     return min(min_successful_uploads, max(1, contact_sheet_count))
 
 
-async def process_meta(meta: Meta, base_dir: str) -> bool:
-    """Process the metadata for each queued path."""
-    if not meta.imghost:
-        meta.imghost = config["DEFAULT"]["img_host_1"]
-        try:
-            has_oeimg_config = any(config["DEFAULT"].get(key) == "oeimg" for key in config["DEFAULT"] if key.startswith("img_host_"))
-            if has_oeimg_config:
-                logger.info("[red]oeimg is now onlyimage, your config is being updated[/red]")
-                update_oeimg_to_onlyimage()
-        except Exception as e:
-            logger.error(f"[red]Error checking image hosts: {e}[/red]")
-            return False
+def skip_unsupported_release(meta: Meta, error: UnsupportedSiteCheckError, stage: str = "prep") -> None:
+    """Mark a release that site check mode cannot handle as skipped, not failed."""
+    logger.info(f"[yellow]Skipping {escape(Path(str(meta.path or '')).name)}: {escape(str(error))}[/yellow]")
+    webui_events.notice("attention", f"Skipped: {error}")
+    webui_events.stage(stage, "skip")
+    meta.skipped_unsupported = True
 
-    if not meta.unattended:
-        ua = config["DEFAULT"].get("auto_mode", False)
-        if str(ua).lower() == "true":
-            meta.unattended = True
-            logger.info("[yellow]Running in Auto Mode")
-    prep = Prep(screens=meta.screens, img_host=meta.imghost, config=config, publish_preview=_publish_webui_preview_target)
-    webui_events.stage("prep", "start")
-    try:
-        meta = await prep.gather_prep(meta=meta, mode="cli")
-    except Exception as e:
-        logger.info(f"Error in gather_prep: {e}")
-        logger.info(traceback.format_exc())
-        return False
 
-    # Load covers.json if it exists and not already present in meta
-    covers_file = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/covers.json"
-    if Path(covers_file).exists() and not meta.hosted_artwork:
-        try:
-            async with aiofiles.open(covers_file, encoding="utf-8") as f:
-                content = await f.read()
-                loaded_covers: list[dict[str, Any]] | None = json.loads(content)
-                if isinstance(loaded_covers, list):
-                    meta.hosted_artwork = loaded_covers
-                    logger.debug(f"[green]Loaded {len(loaded_covers)} hosted artwork records from covers.json")
-        except Exception as e:
-            logger.debug(f"[red]Error loading covers.json into meta.hosted_artwork: {e}")
-
-    parser: Any = Args(config)
-    helper: Any = UploadHelper(config)
-
-    raw_trackers: list[str] | str = meta.trackers
-    if isinstance(raw_trackers, list):
-        raw_trackers_list = raw_trackers
-        trackers = [t.strip().upper() for t in raw_trackers_list if t.strip()]
-    else:
-        trackers = [t.strip().upper() for t in raw_trackers.split(",") if t.strip()] if raw_trackers != "" else []
-    meta.trackers = trackers
-
-    if isinstance(meta.trackers_remove, str) and meta.trackers_remove:
-        remove_list = [t.strip().upper() for t in meta.trackers_remove.split(",")]
-        for tracker in remove_list:
-            if tracker in meta.trackers:
-                meta.trackers.remove(tracker)
-
-    # The category is final after gather_prep.  Remove incompatible trackers
-    # before generating tracker-specific names, prompting for confirmation, or
-    # validating their credentials.  The later status/upload stages retain the
-    # same check as a defensive guard for tracker lists changed after this point.
-    TrackerSetup(config=config).filter_unsupported_trackers(meta)
-
-    meta.name_notag, meta.name, meta.clean_name, meta.potential_missing = await name_manager.get_name(meta)
-
-    logger.debug(f"Trackers list before editing: {meta.trackers}")
-    await write_meta_file(meta)
-    _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
-
-    # For BOOK category, certain trackers (e.g. CAPYBARABR) require title, author, year and language.
-    # Prompt here - on the shared meta - so the data flows into every tracker's upload
-    # and into get_name (which runs again below if any field was filled in).
-    if meta.category == "BOOK":
-        await _prompt_book_meta(meta)
-        while not await _ensure_valid_book_artwork(meta):
-            if meta.unattended:
-                logger.info("[yellow]BOOK upload: no valid cover could be obtained. Skipping all selected trackers.[/yellow]")
-                meta.trackers = []
-                break
-            meta.artwork_path = ""
-            meta.artwork_url = ""
-            await _prompt_book_meta(meta)
-
-    if meta.category == "GAME":
-        await _prompt_game_meta(meta)
-
-    if meta.category == "MUSIC":
-        await _prompt_music_meta(meta)
-        await _confirm_music_folder_hints(meta)
-
-    meta = await gen_desc(meta, takescreens_manager, uploadscreens_manager)
-    webui_events.stage("prep", "done")
-
-    editargs_tracking: tuple[str, ...] = ()
-    previous_trackers = meta.trackers
-    webui_events.stage("confirm", "start")
-    try:
-        confirm = await helper.get_confirmation(meta)
-    except EOFError:
-        logger.info("\n[red]Exiting on user request (Ctrl+C)[/red]")
-        await cleanup_manager.cleanup()
-        cleanup_manager.reset_terminal()
-        sys.exit(1)
+async def _handle_edit_confirmation_loop(
+    meta: Meta,
+    confirm: bool,
+    editargs_tracking: tuple[str, ...],
+    previous_trackers: list[str] | str,
+    helper: Any,
+    parser: Any,
+    prep: Prep,
+) -> tuple[bool, Meta]:
     while confirm is False:
         try:
             # The Web UI shows the declined summary, quick corrections and the
@@ -1410,7 +1388,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             webui_events.notice("attention", "Skipped on your request; nothing was uploaded.")
             webui_events.stage("confirm", "skip")
             meta.skipped_by_user = True
-            return False
+            return False, meta
 
         if not editargs_str or not editargs_str.strip():
             logger.info("[yellow]No input provided. Please enter arguments, type `continue` to continue, `skip` to skip this upload, or press Ctrl+C to exit.[/yellow]")
@@ -1434,7 +1412,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
         # Carry original args over, let parse handle duplicates
         original_args = meta.item_args if meta.item_args is not None else list(sys.argv[1:])
         try:
-            edited_meta, _help, _before_args = cast(
+            edited_meta, edit_parser, _before_args = cast(
                 tuple[Meta, Any, Any], parser.parse(list(original_args) + list(next_editargs), meta.copy() if webui_roots is not None else meta)
             )
         except SystemExit:
@@ -1451,6 +1429,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
         if edited_meta is not meta:
             # Apply the validated copy in place: the caller keeps using this object for the upload.
             meta.update(edited_meta)
+        upload_history.keep_given_ids(meta, edit_parser, next_editargs)
         editargs_tracking = next_editargs
         if not meta.trackers:
             meta.trackers = previous_trackers
@@ -1463,8 +1442,16 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             meta.trackers = [t.strip().upper() for t in meta.trackers if t]
         logger.debug(f"Trackers list during edit process: {meta.trackers}")
         meta.edit = True
-        meta = await prep.gather_prep(meta=meta, mode="cli")
+        try:
+            meta = await prep.gather_prep(meta=meta, mode="cli")
+        except UnsupportedSiteCheckError as e:
+            # The edit can turn on --site-check for a release it cannot handle.
+            skip_unsupported_release(meta, e, stage="confirm")
+            return False, meta
         TrackerSetup(config=config).filter_unsupported_trackers(meta)
+        if meta.category == "MUSIC" and _music_artwork_required(meta) and not is_valid_cover_image(meta.artwork_path):
+            # The edit can add a tracker that requires the artwork skipped earlier.
+            await _prompt_music_meta(meta)
         meta.name_notag, meta.name, meta.clean_name, meta.potential_missing = await name_manager.get_name(meta)
         await write_meta_file(meta)
         _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
@@ -1476,192 +1463,17 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             cleanup_manager.reset_terminal()
             sys.exit(1)
 
-    webui_events.stage("confirm", "done")
+    return True, meta
 
-    meta.client_skipped_trackers = []
-    if meta.remove_trackers:
-        removed: list[str] = []
-        remove_trackers_list = [t for t in meta.remove_trackers if t] if isinstance(meta.remove_trackers, list) else [str(meta.remove_trackers)]
-        current_trackers = meta.trackers if isinstance(meta.trackers, list) else [meta.trackers]
-        for tracker in remove_trackers_list:
-            if tracker in current_trackers:
-                if meta.debug:
-                    logger.debug(f"[DEBUG] Would have removed {tracker} found in client")
-                else:
-                    current_trackers.remove(tracker)
-                    removed.append(tracker)
-        meta.trackers = current_trackers
-        if removed:
-            meta.client_skipped_trackers = list(dict.fromkeys(removed))
-            logger.info(f"[yellow]Removing trackers already in your client: {', '.join(removed)}[/yellow]")
-    if not meta.trackers:
-        logger.info("[red]No trackers remain after removal.[/red]")
-        webui_events.stage("dupes", "skip")
-        successful_trackers = 0
-        meta.skip_uploading = 10
 
-    else:
-        logger.info(f"Processing for upload: [green]{meta.name}[/green]...")
-
-        # reset trackers after any removals
-        trackers = meta.trackers
-
-        for tracker in [
-            "1PTBA",
-            "ASIANCINEMA",
-            "AITHER",
-            "BJSHARE",
-            "BRASILTRACKER",
-            "CAPYBARABR",
-            "CURUPIRA",
-            "DARKPEERS",
-            "FUNFILE",
-            "GREATPOSTERWALL",
-            "HAWKEUNO",
-            "INFINITYHD",
-            "LAJIDUI",
-            "LASTDIGITALUNDERGROUND",
-            "LEMONHD",
-            "LONGPT",
-            "LATTEAM",
-            "MAKINGOFF",
-            "ONLYENCODES",
-            "PTCAFE",
-            "PTGTK",
-            "PTSKIT",
-            "PTZONE",
-            "RAILGUNPT",
-            "SAMARITANO",
-            "SHAREISLAND",
-            "SPEEDAPP",
-            "SUIO",
-            "TORRENTEROS",
-            "TVCHAOSUK",
-            "ULCX",
-            "XINGYUNGEPT",
-            "ZMPT",
-        ]:
-            if tracker in trackers:
-                status_dict = meta.tracker_status.setdefault(tracker, {})
-                status_dict["skip_upload"] = meta.unattended_audio_skip or meta.unattended_subtitle_skip
-
-        await asyncio.sleep(0.2)
-        await write_meta_file(meta)
-        _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
-        await asyncio.sleep(0.2)
-
-        try:
-            await validate_tracker_logins(meta, trackers)
-            await asyncio.sleep(0.2)
-        except Exception as e:
-            logger.warning(f"[yellow]Warning: Tracker validation encountered an error: {e}[/yellow]")
-
-        webui_events.stage("dupes", "start")
-        successful_trackers = await TrackerStatusManager(config=config).process_all_trackers(meta)
-        webui_events.stage("dupes", "done")
-
-        if meta.trackers_pass is not None:
-            try:
-                meta.skip_uploading = int(meta.trackers_pass)
-            except ValueError, TypeError:
-                meta.skip_uploading = 1
-        else:
-            tracker_pass_checks = config["DEFAULT"].get("tracker_pass_checks")
-            if isinstance(tracker_pass_checks, (int, str)):
-                try:
-                    meta.skip_uploading = int(tracker_pass_checks)
-                except ValueError, TypeError:
-                    meta.skip_uploading = 1
-            else:
-                meta.skip_uploading = 1
-
-    skip_uploading = meta.skip_uploading
-    try:
-        skip_uploading_int = int(skip_uploading) if skip_uploading else 0
-    except ValueError, TypeError:
-        skip_uploading_int = 0
-
-    if successful_trackers < skip_uploading_int and not meta.debug:
-        logger.info(f"[red]Not enough successful trackers ({successful_trackers}/{skip_uploading_int}). No uploads being processed.[/red]")
-        return True
-
-    meta.we_are_uploading = True
-    common = Common(config)
-    if meta.site_check:
-        tracker_status = cast(dict[str, dict[str, Any]], meta.tracker_status)
-        for tracker in meta.trackers:
-            upload_status = tracker_status.get(tracker, {}).get("upload", False)
-            if not upload_status:
-                if tracker == "AITHER" and meta.aither_trumpable and len(meta.aither_trumpable) > 0:
-                    pass
-                else:
-                    continue
-            if tracker not in tracker_status:
-                continue
-
-            log_path = f"{base_dir}{'/' + 'tmp' + '/'}{tracker}_search_results.json"
-            if not await common.path_exists(log_path):
-                await common.makedirs(str(Path(log_path).parent))
-
-            search_data: list[dict[str, Any]] = []
-            if Path(log_path).exists():
-                try:
-                    async with aiofiles.open(log_path, encoding="utf-8") as f:
-                        content = await f.read()
-                        loaded: Any = json.loads(content) if content.strip() else []
-                        search_data = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
-                except Exception:
-                    search_data = []
-
-            existing_uuids = {entry.get("uuid") for entry in search_data}
-
-            if meta.uuid not in existing_uuids:
-                search_entry: dict[str, Any] = {
-                    "uuid": meta.uuid,
-                    "path": meta.path,
-                    "imdb_id": meta.imdb_id,
-                    "tmdb_id": meta.tmdb_id,
-                    "tvdb_id": meta.tvdb_id,
-                    "mal_id": meta.mal_id,
-                    "tvmaze_id": meta.tvmaze_id,
-                }
-                if tracker == "AITHER":
-                    search_entry["trumpable"] = meta.aither_trumpable
-                search_data.append(search_entry)
-
-                async with aiofiles.open(log_path, "w", encoding="utf-8") as f:
-                    await f.write(json.dumps(search_data, indent=4))
-        meta.we_are_uploading = False
-        return True
-
-    # Prep normally starts these while metadata and screenshots are being
-    # generated. Keep this fallback for paths which bypass normal prep.
-    early_artifact_tasks = get_early_artifact_tasks(meta.uuid) or start_early_artifact_tasks(meta, client, config)
-    early_base_torrent_task, early_usenet_prepare_task = early_artifact_tasks
-
-    filename: str = meta.title
-    bdmv_filename = meta.filename
-    bdinfo = meta.bdinfo
-    file_list = [str(p) for p in meta.filelist if str(p)]
-    videopath: str = ""
-    if file_list:
-        videopath = file_list[0]
-    elif meta.is_disc == "HDDVD" and meta.discs:
-        videopath = meta.discs[0].get("largest_evo", "")
-    logger.debug(f"Processing {filename} for upload.....")
-
-    from src.screenshot_overlays import overlays_active
-
-    meta.frame_overlay = overlays_active(config["DEFAULT"])
-
-    bdmv_mi_created = False
-    tracker_status_map = cast(dict[str, dict[str, Any]], meta.tracker_status)
-    for tracker in ["ANTHELION", "DIGITALCORE", "HAWKEUNO", "LOCADORA"]:
-        upload_status = tracker_status_map.get(tracker, {}).get("upload", False)
-        if tracker in trackers and upload_status is True and not bdmv_mi_created:
-            await common.get_bdmv_mediainfo(meta)
-            bdmv_mi_created = True
-
+async def _process_meta_screens(
+    meta: Meta,
+    videopath: str,
+    filename: str,
+    bdmv_filename: str,
+    bdinfo: Any,
+    base_dir: str,
+) -> bool:
     webui_events.stage("screens", "start")
     progress_task = asyncio.create_task(print_progress("[yellow]Still processing, please wait...", interval=10))
     try:
@@ -1681,15 +1493,19 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                         image_data = cast(dict[str, Any], json.loads(content)) if content.strip() else {}
 
                         if "image_list" in image_data and not meta.image_list:
-                            meta.image_list = image_data["image_list"]
-                            logger.debug(f"[cyan]Loaded {len(image_data['image_list'])} previously saved image links")
+                            raw_img_list = image_data["image_list"]
+                            if isinstance(raw_img_list, list):
+                                meta.image_list = cast(list[dict[str, Any]], raw_img_list)
+                                logger.debug(f"[cyan]Loaded {len(raw_img_list)} previously saved image links")
 
                         if "image_sizes" in image_data and not meta.image_sizes:
-                            meta.image_sizes = image_data["image_sizes"]
-                            logger.debug("[cyan]Loaded previously saved image sizes")
+                            raw_sizes = image_data["image_sizes"]
+                            if isinstance(raw_sizes, dict):
+                                meta.image_sizes = cast(dict[str, Any], raw_sizes)
+                                logger.debug("[cyan]Loaded previously saved image sizes")
 
                         if "tonemapped" in image_data and not meta.tonemapped:
-                            meta.tonemapped = image_data["tonemapped"]
+                            meta.tonemapped = bool(image_data["tonemapped"])
                             logger.debug("[cyan]Loaded previously saved tonemapped status[/cyan]")
 
                 except Exception as e:
@@ -1724,13 +1540,19 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                 except Exception as e:
                     logger.error(f"[red]Error processing dynamic HDR plots: {e}[/red]")
 
+            # Hosted images discarded in the Web UI leave the list before the
+            # capture cutoff is checked, so fresh frames are captured and hosted.
+            from src.screenshot_review import discard_remote_images
+
+            meta.image_list, reviewed_uploads = discard_remote_images(Path(meta.base_dir) / "tmp" / meta.uuid, cast(list[dict[str, Any]], meta.image_list or []))
+
             # Take Screenshots
             try:
                 # Keep the later upload count in sync with screenshots removed
                 # through the Web UI review while this run awaited confirmation.
                 from src.screenshot_review import target_count
 
-                meta.screens = target_count(Path(meta.base_dir) / "tmp" / meta.uuid, meta.screens)
+                meta.screens = target_count(Path(meta.base_dir) / "tmp" / meta.uuid, meta.screens, allow_empty=meta.category == "BOOK")
                 if meta.category == "MUSIC":
                     logger.debug("[cyan]MUSIC: skipping video screenshots and MediaInfo-dependent image processing.[/cyan]")
                 elif meta.is_disc == "BDMV":
@@ -1748,6 +1570,8 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                             0,
                             cleanup_after_capture=False,
                         )
+                        # Covers runs whose early capture was skipped or failed.
+                        await capture_extra_disc_screenshots(meta, config, takescreens_manager)
                     except asyncio.CancelledError as e:
                         await cleanup_screenshot_temp_files(meta)
                         await asyncio.sleep(0.1)
@@ -1772,6 +1596,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                             retry_cap=False,
                             cleanup_after_capture=False,
                         )
+                        await capture_extra_disc_screenshots(meta, config, takescreens_manager)
                     except asyncio.CancelledError as e:
                         await cleanup_screenshot_temp_files(meta)
                         await asyncio.sleep(0.1)
@@ -1858,11 +1683,16 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             # Remote images can be reviewed in the WebUI.  Replacements and
             # additions remain local until this normal hosting stage, even if
             # the original remote list already satisfies the cutoff.
-            from src.screenshot_review import staged_remote_uploads
-
-            reviewed_uploads = staged_remote_uploads(Path(meta.base_dir) / "tmp" / meta.uuid, cast(list[dict[str, Any]], meta.image_list or []))
-            needs_shared_image_host = any(tracker not in {"HDBITS", "PTERCLUB"} or not tracker_class_map[tracker](config=config).rehost_images for tracker in meta.trackers)
-            if (len(meta.image_list) < cutoff or reviewed_uploads) and meta.skip_imghost_upload is False and meta.category not in ("GAME", "MUSIC") and needs_shared_image_host:
+            needs_shared_image_host = any(
+                tracker != "PEERGARDEN" and (tracker not in {"HDBITS", "PTERCLUB"} or not tracker_class_map[tracker](config=config).rehost_images) for tracker in meta.trackers
+            )
+            needs_review_image_host = "PEERGARDEN" in meta.trackers and bool(reviewed_uploads)
+            if (
+                (needs_shared_image_host or needs_review_image_host)
+                and (len(meta.image_list) < cutoff or reviewed_uploads)
+                and meta.skip_imghost_upload is False
+                and meta.category not in ("GAME", "MUSIC")
+            ):
                 # Validate and (if needed) rehost images to tracker-approved hosts before uploading any new screenshots.
                 trackers_with_image_host_requirements = {
                     "BEYONDHD",
@@ -1876,7 +1706,18 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                     "TVCHAOSUK",
                 }
 
-                relevant_trackers = [t for t in cast(list[Any], meta.trackers) if isinstance(t, str) and t in trackers_with_image_host_requirements and t in tracker_class_map]
+                # Trackers skipped at the dupe check (or declined) do not get their images rehosted.
+                # A tracker with no recorded status is kept, as is every tracker of a manual run.
+                status_map = cast(dict[str, Any], meta.tracker_status or {})
+                manual_run = "MANUAL" in cast(list[Any], meta.trackers)
+                upload_targets = [
+                    t
+                    for t in cast(list[Any], meta.trackers)
+                    if isinstance(t, str)
+                    and t not in {"MANUAL", "USENET"}
+                    and (manual_run or t not in status_map or bool(cast(dict[str, Any], status_map[t]).get("upload", False)))
+                ]
+                relevant_trackers = [t for t in upload_targets if t in trackers_with_image_host_requirements and t in tracker_class_map]
 
                 # Prefer a configured host accepted by all relevant trackers.  If that is
                 # not possible, keep processing the compatible trackers and skip only
@@ -1941,11 +1782,21 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                             if common_configured_hosts:
                                 allowed_hosts = common_configured_hosts
                             else:
-                                configured_host_set = set(configured_hosts)
+                                approved_by_tracker = dict(zip(relevant_trackers, approved_sets, strict=True))
+                                # A tracker can rehost with its own image settings (DigitalCore's
+                                # force_rehost_images adds ShareX), so those hosts count too.
+                                hosts_by_tracker: dict[str, list[str]] = {}
+                                for tracker_name in relevant_trackers:
+                                    tracker_hosts = list(configured_hosts)
+                                    own_config = getattr(getattr(tracker_instances[tracker_name], "rehost_images_manager", None), "default_config", None)
+                                    if isinstance(own_config, dict):
+                                        for host_index in range(1, 10):
+                                            own_host = cast(dict[str, Any], own_config).get(f"img_host_{host_index}")
+                                            if own_host and str(own_host) not in tracker_hosts:
+                                                tracker_hosts.append(str(own_host))
+                                    hosts_by_tracker[tracker_name] = tracker_hosts
                                 incompatible_trackers = [
-                                    tracker_name
-                                    for tracker_name, approved_hosts in zip(relevant_trackers, approved_sets, strict=True)
-                                    if not approved_hosts & configured_host_set
+                                    tracker_name for tracker_name in relevant_trackers if not approved_by_tracker[tracker_name] & set(hosts_by_tracker[tracker_name])
                                 ]
 
                                 if incompatible_trackers:
@@ -1966,6 +1817,14 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                                         "[yellow]No single configured image host supports every remaining tracker. "
                                         "Compatible trackers will use their own configured image-host fallback when needed.[/yellow]"
                                     )
+                                    # When every upload target has host rules, a host none of them accepts
+                                    # would only be rehosted away: start on the first tracker's host instead.
+                                    if all(t in trackers_with_image_host_requirements for t in upload_targets):
+                                        first_hosts = [h for h in hosts_by_tracker[relevant_trackers[0]] if h in approved_by_tracker[relevant_trackers[0]]]
+                                        current_host = str(meta.imghost or config["DEFAULT"].get("img_host_1") or "")
+                                        if first_hosts and not any(current_host in approved for approved in approved_by_tracker.values()):
+                                            logger.debug(f"[cyan]Image host debug: no target accepts '{current_host}'; starting on '{first_hosts[0]}'.[/cyan]")
+                                            meta.imghost = first_hosts[0]
 
                             # Prefer the user-selected host if it's valid for all relevant trackers; otherwise
                             # fall back to the first common configured host by config priority (img_host_1..img_host_9).
@@ -1994,51 +1853,52 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                     logger.debug(
                         f"[cyan]Image host debug: pre-upload_screens meta.imghost={meta.imghost} image_list={len(image_list_for_debug)} cutoff={meta.cutoff} screens={meta.screens}[/cyan]"
                     )
-                return_dict: dict[str, Any] = {}
                 try:
-                    default_cfg_obj = config.get("DEFAULT", {})
-                    default_cfg = cast(dict[str, Any], default_cfg_obj) if isinstance(default_cfg_obj, dict) else {}
-                    min_successful_uploads = int(default_cfg.get("min_successful_image_uploads", 3))
-                    if meta.category == "BOOK":
-                        meta.screens, min_successful_uploads = book_screens(meta, min_successful_uploads)
-                    elif meta.category == "XXX":
-                        min_successful_uploads = xxx_min_successful_uploads(meta, min_successful_uploads)
+                    if needs_shared_image_host:
+                        return_dict: dict[str, Any] = {}
+                        default_cfg_obj = config.get("DEFAULT", {})
+                        default_cfg = cast(dict[str, Any], default_cfg_obj) if isinstance(default_cfg_obj, dict) else {}
+                        min_successful_uploads = int(default_cfg.get("min_successful_image_uploads", 3))
+                        if meta.category == "BOOK":
+                            meta.screens, min_successful_uploads = book_screens(meta, min_successful_uploads)
+                        elif meta.category == "XXX":
+                            min_successful_uploads = xxx_min_successful_uploads(meta, min_successful_uploads)
 
-                    host_order: list[str] = []
-                    for host_index in range(1, 10):
-                        host_key = f"img_host_{host_index}"
-                        host = default_cfg.get(host_key)
-                        if host and host not in host_order:
-                            host_str = str(host)
-                            if allowed_hosts is None or host_str in allowed_hosts:
-                                host_order.append(host_str)
+                        host_order: list[str] = []
+                        for host_index in range(1, 10):
+                            host_key = f"img_host_{host_index}"
+                            host = default_cfg.get(host_key)
+                            if host and host not in host_order:
+                                host_str = str(host)
+                                if allowed_hosts is None or host_str in allowed_hosts:
+                                    host_order.append(host_str)
 
-                    current_img_host = str(meta.imghost or default_cfg.get("img_host_1") or "")
-                    if current_img_host and current_img_host not in host_order and (allowed_hosts is None or current_img_host in allowed_hosts):
-                        host_order.insert(0, current_img_host)
+                        current_img_host = str(meta.imghost or default_cfg.get("img_host_1") or "")
+                        if current_img_host and current_img_host not in host_order and (allowed_hosts is None or current_img_host in allowed_hosts):
+                            host_order.insert(0, current_img_host)
 
-                    if not host_order and allowed_hosts:
-                        host_order = list(allowed_hosts)
+                        if not host_order and allowed_hosts:
+                            host_order = list(allowed_hosts)
 
-                    start_index = host_order.index(current_img_host) if current_img_host in host_order else 0
-                    image_list_count = 0
+                        start_index = host_order.index(current_img_host) if current_img_host in host_order else 0
+                        image_list_count = 0
 
-                    for idx in range(start_index, len(host_order)):
-                        meta.imghost = host_order[idx]
-                        await uploadscreens_manager.upload_screens(meta, meta.screens, 1, 0, meta.screens, [], return_dict=return_dict, allowed_hosts=allowed_hosts)
-                        image_list_count = len(meta.image_list or [])
-                        logger.debug(f"[cyan]Image host debug: post-upload_screens image_list={image_list_count}[/cyan]")
+                        for idx in range(start_index, len(host_order)):
+                            meta.imghost = host_order[idx]
+                            await uploadscreens_manager.upload_screens(meta, meta.screens, 1, 0, meta.screens, [], return_dict=return_dict, allowed_hosts=allowed_hosts)
+                            image_list_count = len(meta.image_list or [])
+                            logger.debug(f"[cyan]Image host debug: post-upload_screens image_list={image_list_count}[/cyan]")
 
-                        if image_list_count >= min_successful_uploads:
-                            break
+                            if image_list_count >= min_successful_uploads:
+                                break
 
-                        if idx + 1 < len(host_order):
-                            logger.info(
-                                f"[yellow]Only {image_list_count} images uploaded; minimum is {min_successful_uploads}. Switching to next host: {host_order[idx + 1]}[/yellow]"
-                            )
+                            if idx + 1 < len(host_order):
+                                logger.info(
+                                    f"[yellow]Only {image_list_count} images uploaded; minimum is {min_successful_uploads}. Switching to next host: {host_order[idx + 1]}[/yellow]"
+                                )
 
-                    if image_list_count < min_successful_uploads:
-                        raise Exception(f"Minimum of {min_successful_uploads} successful image uploads required, but only {image_list_count} were uploaded.")
+                        if image_list_count < min_successful_uploads:
+                            raise Exception(f"Minimum of {min_successful_uploads} successful image uploads required, but only {image_list_count} were uploaded.")
 
                     if reviewed_uploads:
                         from src.screenshot_review import apply_staged_remote_uploads
@@ -2062,6 +1922,9 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                             uploaded_review_images,
                             reviewed_uploads,
                         )
+                        if needs_review_image_host:
+                            # Include explicit additions when PeerGarden uses the reviewed hosted set.
+                            meta.screens = max(meta.screens, len(meta.image_list))
 
                     # Now that image_list exists, populate tracker-specific keys (and only reupload if required)
                     for tracker_name in relevant_trackers:
@@ -2119,14 +1982,16 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                         try:
                             async with aiofiles.open(covers_file, encoding="utf-8") as f:
                                 content = await f.read()
-                                loaded_covers = json.loads(content)
-                                if isinstance(loaded_covers, list) and len(loaded_covers) > 0 and loaded_covers[0].get("raw_url"):
-                                    use_cached_cover = True
-                                    meta.hosted_artwork = loaded_covers
-                                    raw_url = loaded_covers[0]["raw_url"]
-                                    meta.artwork_url = raw_url
-                                    meta.rehosted_artwork_url = raw_url
-                                    logger.debug(f"[green]Using cached cover from covers.json: {raw_url}")
+                                loaded_covers_raw: object = json.loads(content)
+                                if isinstance(loaded_covers_raw, list) and len(loaded_covers_raw) > 0 and isinstance(loaded_covers_raw[0], dict):
+                                    first_cover = cast(dict[str, object], loaded_covers_raw[0])
+                                    raw_url = str(first_cover.get("raw_url") or "")
+                                    if raw_url:
+                                        use_cached_cover = True
+                                        meta.hosted_artwork = [cast(dict[str, Any], d) for d in cast(list[object], loaded_covers_raw) if isinstance(d, dict)]
+                                        meta.artwork_url = raw_url
+                                        meta.rehosted_artwork_url = raw_url
+                                        logger.debug(f"[green]Using cached cover from covers.json: {raw_url}")
                         except Exception as e:
                             logger.debug(f"[red]Error reading covers.json cache: {e}")
 
@@ -2154,7 +2019,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             if "image_list" in meta and meta.image_list:
                 try:
                     image_list = cast(list[Any], meta.image_list or [])
-                    image_data = {"image_list": image_list, "image_sizes": meta.image_sizes, "tonemapped": meta.tonemapped}
+                    image_data: dict[str, object] = {"image_list": image_list, "image_sizes": meta.image_sizes, "tonemapped": meta.tonemapped}
 
                     async with aiofiles.open(f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/image_data.json", "w", encoding="utf-8") as img_file:
                         await img_file.write(json.dumps(image_data, indent=4))
@@ -2167,6 +2032,351 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
         with contextlib.suppress(asyncio.CancelledError):
             await progress_task
     webui_events.stage("screens", "done")
+    return True
+
+
+def _randomized_torrents_possible(meta: Meta, base_torrent: Path | None) -> bool:
+    """Randomized torrents are copies of the base torrent.
+
+    A --nohash run cannot create a missing base, so there is nothing to copy.
+    A hashing run without a base is a real error and must still surface.
+    """
+    return base_torrent is not None or not meta.nohash
+
+
+def _restrict_to_retry_trackers(meta: Meta) -> None:
+    """Keep a Web UI tracker retry to the trackers it retries.
+
+    Release overrides (user-args.json) applied during prep may select trackers
+    again, including ones whose upload already succeeded; a retry must not
+    upload to those a second time.
+    """
+    retry_trackers = webui_events.retry_trackers()
+    if not retry_trackers:
+        return
+    raw_trackers: list[str] | str = meta.trackers or []
+    trackers = [str(t).strip().upper() for t in (raw_trackers.split(",") if isinstance(raw_trackers, str) else raw_trackers) if str(t).strip()]
+    kept = [tracker for tracker in trackers if tracker in retry_trackers]
+    dropped = [tracker for tracker in trackers if tracker not in retry_trackers]
+    if dropped:
+        logger.info(f"[yellow]Retry limited to {', '.join(kept) or 'no trackers'}; not uploading again to {', '.join(dropped)}.[/yellow]")
+    meta.trackers = kept
+
+
+async def process_meta(meta: Meta, base_dir: str) -> bool:
+    """Process the metadata for each queued path."""
+    if not meta.imghost:
+        meta.imghost = config["DEFAULT"]["img_host_1"]
+        try:
+            has_oeimg_config = any(config["DEFAULT"].get(key) == "oeimg" for key in config["DEFAULT"] if key.startswith("img_host_"))
+            if has_oeimg_config:
+                logger.info("[red]oeimg is now onlyimage, your config is being updated[/red]")
+                update_oeimg_to_onlyimage()
+        except Exception as e:
+            logger.error(f"[red]Error checking image hosts: {e}[/red]")
+            return False
+
+    if not meta.unattended:
+        ua = config["DEFAULT"].get("auto_mode", False)
+        if str(ua).lower() == "true":
+            meta.unattended = True
+            logger.info("[yellow]Running in Auto Mode")
+    prep = Prep(screens=meta.screens, img_host=meta.imghost, config=config, publish_preview=_publish_webui_preview_target)
+    webui_events.stage("prep", "start")
+    try:
+        meta = await prep.gather_prep(meta=meta, mode="cli")
+    except UnsupportedSiteCheckError as e:
+        skip_unsupported_release(meta, e)
+        return False
+    except Exception as e:
+        logger.info(f"Error in gather_prep: {e}")
+        logger.info(traceback.format_exc())
+        return False
+
+    # Load covers.json if it exists and not already present in meta
+    covers_file = f"{meta.base_dir}{'/' + 'tmp' + '/'}{meta.uuid}/covers.json"
+    if Path(covers_file).exists() and not meta.hosted_artwork:
+        try:
+            async with aiofiles.open(covers_file, encoding="utf-8") as f:
+                content = await f.read()
+                loaded_covers: list[dict[str, Any]] | None = json.loads(content)
+                if isinstance(loaded_covers, list):
+                    meta.hosted_artwork = loaded_covers
+                    logger.debug(f"[green]Loaded {len(loaded_covers)} hosted artwork records from covers.json")
+        except Exception as e:
+            logger.debug(f"[red]Error loading covers.json into meta.hosted_artwork: {e}")
+
+    parser: Any = Args(config)
+    helper: Any = UploadHelper(config)
+
+    raw_trackers: list[str] | str = meta.trackers
+    if isinstance(raw_trackers, list):
+        raw_trackers_list = raw_trackers
+        trackers = [t.strip().upper() for t in raw_trackers_list if t.strip()]
+    else:
+        trackers = [t.strip().upper() for t in raw_trackers.split(",") if t.strip()] if raw_trackers != "" else []
+    meta.trackers = trackers
+
+    if isinstance(meta.trackers_remove, str) and meta.trackers_remove:
+        remove_list = [t.strip().upper() for t in meta.trackers_remove.split(",")]
+        for tracker in remove_list:
+            if tracker in meta.trackers:
+                meta.trackers.remove(tracker)
+    _restrict_to_retry_trackers(meta)
+
+    # The category is final after gather_prep.  Remove incompatible trackers
+    # before generating tracker-specific names, prompting for confirmation, or
+    # validating their credentials.  The later status/upload stages retain the
+    # same check as a defensive guard for tracker lists changed after this point.
+    TrackerSetup(config=config).filter_unsupported_trackers(meta)
+
+    meta.name_notag, meta.name, meta.clean_name, meta.potential_missing = await name_manager.get_name(meta)
+
+    logger.debug(f"Trackers list before editing: {meta.trackers}")
+    await write_meta_file(meta)
+    _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
+
+    # For BOOK category, certain trackers (e.g. CAPYBARABR) require title, author, year and language.
+    # Prompt here - on the shared meta - so the data flows into every tracker's upload
+    # and into get_name (which runs again below if any field was filled in).
+    if meta.category == "BOOK":
+        await _prompt_book_meta(meta)
+        while not await _ensure_valid_book_artwork(meta):
+            if meta.unattended:
+                logger.info("[yellow]BOOK upload: no valid cover could be obtained. Skipping all selected trackers.[/yellow]")
+                meta.trackers = []
+                break
+            meta.artwork_path = ""
+            meta.artwork_url = ""
+            await _prompt_book_meta(meta)
+
+    if meta.category == "GAME":
+        await _prompt_game_meta(meta)
+
+    if meta.category == "MUSIC":
+        await _prompt_music_meta(meta)
+        await _confirm_music_folder_hints(meta)
+
+    meta = await gen_desc(meta, takescreens_manager, uploadscreens_manager)
+    webui_events.stage("prep", "done")
+
+    editargs_tracking: tuple[str, ...] = ()
+    previous_trackers = meta.trackers
+    webui_events.stage("confirm", "start")
+    try:
+        confirm = await helper.get_confirmation(meta)
+    except EOFError:
+        logger.info("\n[red]Exiting on user request (Ctrl+C)[/red]")
+        await cleanup_manager.cleanup()
+        cleanup_manager.reset_terminal()
+        sys.exit(1)
+    confirmed, meta = await _handle_edit_confirmation_loop(
+        meta=meta,
+        confirm=confirm,
+        editargs_tracking=editargs_tracking,
+        previous_trackers=previous_trackers,
+        helper=helper,
+        parser=parser,
+        prep=prep,
+    )
+    if not confirmed:
+        return False
+
+    webui_events.stage("confirm", "done")
+    # Edits at the confirmation re-run prep, so apply the retry limit again.
+    _restrict_to_retry_trackers(meta)
+
+    meta.client_skipped_trackers = []
+    if meta.remove_trackers:
+        removed: list[str] = []
+        remove_trackers_list = [t for t in meta.remove_trackers if t] if isinstance(meta.remove_trackers, list) else [str(meta.remove_trackers)]
+        current_trackers = meta.trackers if isinstance(meta.trackers, list) else [meta.trackers]
+        for tracker in remove_trackers_list:
+            if tracker in current_trackers:
+                if meta.debug:
+                    logger.debug(f"[DEBUG] Would have removed {tracker} found in client")
+                else:
+                    current_trackers.remove(tracker)
+                    removed.append(tracker)
+        meta.trackers = current_trackers
+        if removed:
+            meta.client_skipped_trackers = list(dict.fromkeys(removed))
+            logger.info(f"[yellow]Removing trackers already in your client: {', '.join(removed)}[/yellow]")
+    if not meta.trackers:
+        logger.info("[red]No trackers remain after removal.[/red]")
+        webui_events.stage("dupes", "skip")
+        successful_trackers = 0
+        meta.skip_uploading = 10
+
+    else:
+        logger.info(f"Processing for upload: [green]{meta.name}[/green]...")
+
+        # reset trackers after any removals
+        trackers = meta.trackers
+
+        for tracker in [
+            "1PTBA",
+            "ASIANCINEMA",
+            "AITHER",
+            "AMIGOSSHARE",
+            "BJSHARE",
+            "BRASILTRACKER",
+            "CAPYBARABR",
+            "CURUPIRA",
+            "DARKPEERS",
+            "FUNFILE",
+            "GREATPOSTERWALL",
+            "HAWKEUNO",
+            "INFINITYHD",
+            "LAJIDUI",
+            "LASTDIGITALUNDERGROUND",
+            "LEMONHD",
+            "LONGPT",
+            "LATTEAM",
+            "MAKINGOFF",
+            "ONLYENCODES",
+            "PTCAFE",
+            "PTGTK",
+            "PTSKIT",
+            "PTZONE",
+            "RAILGUNPT",
+            "SAMARITANO",
+            "SHAREISLAND",
+            "SPEEDAPP",
+            "SUIO",
+            "TORRENTEROS",
+            "TVCHAOSUK",
+            "ULCX",
+            "XINGYUNGEPT",
+            "ZMPT",
+        ]:
+            if tracker in trackers:
+                status_dict = meta.tracker_status.setdefault(tracker, {})
+                status_dict["skip_upload"] = meta.unattended_audio_skip or meta.unattended_subtitle_skip
+
+        await write_meta_file(meta)
+        _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
+
+        try:
+            await validate_tracker_logins(meta, trackers)
+        except Exception as e:
+            logger.warning(f"[yellow]Warning: Tracker validation encountered an error: {e}[/yellow]")
+
+        webui_events.stage("dupes", "start")
+        successful_trackers = await TrackerStatusManager(config=config).process_all_trackers(meta)
+        webui_events.stage("dupes", "done")
+
+        if meta.trackers_pass is not None:
+            try:
+                meta.skip_uploading = int(meta.trackers_pass)
+            except ValueError, TypeError:
+                meta.skip_uploading = 1
+        else:
+            tracker_pass_checks = config["DEFAULT"].get("tracker_pass_checks")
+            if isinstance(tracker_pass_checks, (int, str)):
+                try:
+                    meta.skip_uploading = int(tracker_pass_checks)
+                except ValueError, TypeError:
+                    meta.skip_uploading = 1
+            else:
+                meta.skip_uploading = 1
+
+    skip_uploading = meta.skip_uploading
+    try:
+        skip_uploading_int = int(skip_uploading) if skip_uploading else 0
+    except ValueError, TypeError:
+        skip_uploading_int = 0
+
+    if successful_trackers < skip_uploading_int and not meta.debug:
+        logger.info(f"[red]Not enough successful trackers ({successful_trackers}/{skip_uploading_int}). No uploads being processed.[/red]")
+        return True
+
+    meta.we_are_uploading = True
+    common = Common(config)
+    if meta.site_check:
+        tracker_status = cast(dict[str, dict[str, Any]], meta.tracker_status)
+        for tracker in meta.trackers:
+            upload_status = tracker_status.get(tracker, {}).get("upload", False)
+            if not upload_status:
+                if tracker == "AITHER" and meta.aither_trumpable and len(meta.aither_trumpable) > 0:
+                    pass
+                else:
+                    continue
+            if tracker not in tracker_status:
+                continue
+
+            log_path = f"{base_dir}{'/' + 'tmp' + '/'}{tracker}_search_results.json"
+            if not await common.path_exists(log_path):
+                await common.makedirs(str(Path(log_path).parent))
+
+            search_data: list[dict[str, Any]] = []
+            if Path(log_path).exists():
+                try:
+                    async with aiofiles.open(log_path, encoding="utf-8") as f:
+                        content = await f.read()
+                        loaded: object = json.loads(content) if content.strip() else []
+                        search_data = [cast(dict[str, Any], e) for e in cast(list[object], loaded) if isinstance(e, dict)] if isinstance(loaded, list) else []
+                except Exception:
+                    search_data = []
+
+            existing_uuids = {entry.get("uuid") for entry in search_data}
+
+            if meta.uuid not in existing_uuids:
+                search_entry: dict[str, Any] = {
+                    "uuid": meta.uuid,
+                    "path": meta.path,
+                    "imdb_id": meta.imdb_id,
+                    "tmdb_id": meta.tmdb_id,
+                    "tvdb_id": meta.tvdb_id,
+                    "mal_id": meta.mal_id,
+                    "tvmaze_id": meta.tvmaze_id,
+                }
+                if tracker == "AITHER":
+                    search_entry["trumpable"] = meta.aither_trumpable
+                search_data.append(search_entry)
+
+                async with aiofiles.open(log_path, "w", encoding="utf-8") as f:
+                    await f.write(json.dumps(search_data, indent=4))
+        meta.we_are_uploading = False
+        return True
+
+    # Prep normally starts these while metadata and screenshots are being
+    # generated. Keep this fallback for paths which bypass normal prep.
+    early_artifact_tasks = get_early_artifact_tasks(meta.uuid) or start_early_artifact_tasks(meta, client, config)
+    early_base_torrent_task, early_usenet_prepare_task = early_artifact_tasks
+
+    filename: str = meta.title
+    bdmv_filename = meta.filename
+    bdinfo = meta.bdinfo
+    file_list = [str(p) for p in meta.filelist if str(p)]
+    videopath: str = ""
+    if file_list:
+        videopath = file_list[0]
+    elif meta.is_disc == "HDDVD" and meta.discs:
+        videopath = meta.discs[0].get("largest_evo", "")
+    logger.debug(f"Processing {filename} for upload.....")
+
+    from src.screenshot_overlays import overlays_active
+
+    meta.frame_overlay = overlays_active(config["DEFAULT"])
+
+    bdmv_mi_created = False
+    tracker_status_map = cast(dict[str, dict[str, Any]], meta.tracker_status)
+    for tracker in ["ANTHELION", "DIGITALCORE", "HAWKEUNO", "LOCADORA"]:
+        upload_status = tracker_status_map.get(tracker, {}).get("upload", False)
+        if tracker in trackers and upload_status is True and not bdmv_mi_created:
+            await common.get_bdmv_mediainfo(meta)
+            bdmv_mi_created = True
+
+    if not await _process_meta_screens(
+        meta=meta,
+        videopath=videopath,
+        filename=filename,
+        bdmv_filename=bdmv_filename,
+        bdinfo=bdinfo,
+        base_dir=base_dir,
+    ):
+        return False
 
     webui_events.stage("torrent", "start")
     has_local_subs = bool(meta.subtitle_files)
@@ -2196,7 +2406,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
             if not reuse_torrent or not Path(reuse_torrent).exists():
                 reuse_torrent = await client.find_existing_torrent(meta)
             if reuse_torrent is not None:
-                await TORRENT_CREATOR.create_base_from_existing_torrent(reuse_torrent, meta.base_dir, meta.uuid, meta.source_size)
+                await TORRENT_CREATOR.create_base_from_existing_torrent(reuse_torrent, meta.base_dir, meta.uuid)
 
         # 2. Re-create base torrents if rehash is True
         if meta.rehash is True and meta.nohash is False:
@@ -2210,7 +2420,7 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                 and Path(base_reuse_torrent).exists()
                 and (not has_local_subs or client._torrent_has_no_subtitles(base_reuse_torrent))
             ):
-                await TORRENT_CREATOR.create_base_from_existing_torrent(base_reuse_torrent, meta.base_dir, meta.uuid, meta.source_size)
+                await TORRENT_CREATOR.create_base_from_existing_torrent(base_reuse_torrent, meta.base_dir, meta.uuid)
             if torrent_manifest.default_path("base") is None and meta.nohash is False:
                 await TORRENT_CREATOR.create_torrent(meta, Path(cast(str, meta.path)), "BASE")
             if has_local_subs and torrent_manifest.default_path("base_subs") is None and meta.nohash is False:
@@ -2237,7 +2447,10 @@ async def process_meta(meta: Meta, base_dir: str) -> bool:
                 base_piece_mb = None
 
     if meta.randomized >= 1 and not meta.mkbrr and not is_usenet_only:
-        TORRENT_CREATOR.create_random_torrents(meta.base_dir, meta.uuid, meta.randomized, cast(str, meta.path))
+        if _randomized_torrents_possible(meta, torrent_path):
+            TORRENT_CREATOR.create_random_torrents(meta.base_dir, meta.uuid, meta.randomized, cast(str, meta.path))
+        else:
+            logger.warning("[yellow]Skipping randomized torrents: no base torrent is available and --nohash is set.")
     webui_events.stage("torrent", "done")
 
     await write_meta_file(meta)
@@ -2422,7 +2635,7 @@ async def update_notification() -> str:
     if cached_response:
         remote_version, remote_content = cached_response
     else:
-        remote_version, remote_content = get_remote_version(remote_version_url)
+        remote_version, remote_content = await asyncio.to_thread(get_remote_version, remote_version_url)
         if remote_version and remote_content:
             _write_update_notification_cache(remote_version, remote_content)
     if not remote_version:
@@ -2455,12 +2668,335 @@ def load_heavy_globals() -> None:
     install_gui_prompt_events()
 
 
+async def _execute_upload_flows(
+    meta: Meta,
+    config: dict[str, Any],
+    client: Any,
+    tracker_class_map: Mapping[str, type],
+    api_trackers: list[str],
+    http_trackers: list[str],
+    other_api_trackers: list[str],
+    successful_trackers: int,
+    skip_uploading_int: int,
+    pacer: UploadPacer | None = None,
+) -> None:
+    from src.stats import accumulate_upload_durations
+
+    if successful_trackers < skip_uploading_int and not meta.debug:
+        logger.info(f"[red]Not enough successful trackers ({successful_trackers}/{skip_uploading_int}). No uploads being processed.[/red]")
+        webui_events.stage("upload", "skip")
+    else:
+        webui_events.stage("upload", "start")
+        trackers_upper = [(t).upper() for t in meta.trackers]
+        # Partition trackers into torrent trackers and Usenet indexers
+        torrent_trackers: list[str] = []
+        usenet_trackers: list[str] = []
+        for tracker in meta.trackers:
+            t_upper = (tracker).upper().strip()
+            if t_upper == "USENET":
+                continue
+            tracker_class = tracker_class_map.get(t_upper)
+            if tracker_class and getattr(tracker_class, "is_usenet", False):
+                usenet_trackers.append(tracker)
+                continue
+            torrent_trackers.append(tracker)
+
+        explicit_usenet_post = "USENET" in trackers_upper or meta.usenet
+        eligible_usenet_trackers = [tracker for tracker in usenet_trackers if cast(Mapping[str, Any], meta.tracker_status.get(tracker, {})).get("upload", False)]
+        from src.usenetcreate import select_usenet_episode_indexers
+
+        requested_episode_only_trackers = {tracker.strip().upper() for tracker in meta.usenet_episodes_only if tracker.strip()}
+        episode_usenet_trackers = select_usenet_episode_indexers(usenet_trackers, meta.tracker_status, requested_episode_only_trackers)
+        usenet_cfg = config.get("USENET", {})
+        pesto_season_active = (
+            str(usenet_cfg.get("usenet_uploader", "nyuu")).lower() == "pesto"
+            and bool(usenet_cfg.get("pesto_season_upload", False))
+            and meta.category == "TV"
+            and bool(meta.tv_pack)
+            and bool(meta.path)
+            and Path(meta.path).is_dir()
+        )
+        need_usenet_post = explicit_usenet_post or len(eligible_usenet_trackers) > 0 or (pesto_season_active and bool(episode_usenet_trackers))
+
+        async def upload_usenet_flow(
+            meta: Meta,
+            selected_usenet_trackers: list[str],
+            episode_usenet_trackers: list[str],
+            pack_usenet_trackers: list[str],
+            need_usenet_post: bool,
+            has_usenet_trackers: bool,
+            pesto_season_enabled: bool,
+        ) -> None:
+            if need_usenet_post:
+                from src.usenetcreate import (
+                    apply_episode_upload_summary,
+                    build_usenet_indexer_metas,
+                    mark_usenet_post_failed,
+                    prepare_and_upload_usenet,
+                    prepare_usenet_episode_screenshots,
+                    select_usenet_indexers_for_submission,
+                )
+
+                episode_artifact_dirs: set[Path] = set()
+                try:
+                    episodes_only_trackers = {tracker.strip().upper() for tracker in meta.usenet_episodes_only if tracker.strip()}
+                    if episodes_only_trackers:
+                        selected_tracker_names = {tracker.strip().upper() for tracker in selected_usenet_trackers}
+                        unknown_trackers = episodes_only_trackers - selected_tracker_names
+                        if unknown_trackers:
+                            raise ValueError(f"--usenet-episodes-only contains indexers that are not selected for this upload: {', '.join(sorted(unknown_trackers))}")
+                        if not pesto_season_enabled:
+                            raise ValueError("--usenet-episodes-only requires an active Pesto season-pack upload")
+
+                    nzb_path = await prepare_and_upload_usenet(meta, config)
+                    if nzb_path:
+                        meta.nzb_path = str(nzb_path)
+                        logger.info("[bold green]Usenet upload completed successfully!")
+                        if selected_usenet_trackers:
+                            nzb_paths = meta.usenet_nzb_paths or [str(nzb_path)]
+                            indexer_metas = await build_usenet_indexer_metas(
+                                meta,
+                                nzb_paths,
+                                episode_usenet_trackers,
+                                meta.usenet_pack_nzb_path,
+                            )
+                            if meta.tv_pack:
+                                logger.info(f"[yellow]Processing {len(indexer_metas)} NZB upload(s) to Usenet indexers: {', '.join(selected_usenet_trackers)}.....")
+                            failed_episode_nzbs: dict[str, list[str]] = {tracker.upper(): [] for tracker in episode_usenet_trackers}
+                            uploaded_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
+                            duplicate_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
+                            skipped_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
+                            episode_report: list[tuple[str, list[str]]] = []
+                            for index, meta_usenet in enumerate(indexer_metas, start=1):
+                                is_pack_submission = meta_usenet.usenet_is_pack
+                                if not is_pack_submission:
+                                    episode_artifact_dirs.add(Path(meta_usenet.base_dir) / "tmp" / meta_usenet.uuid)
+                                submission_trackers = select_usenet_indexers_for_submission(
+                                    pack_usenet_trackers if is_pack_submission else episode_usenet_trackers,
+                                    episodes_only_trackers,
+                                    is_pack=is_pack_submission,
+                                )
+                                meta_usenet["trackers"] = submission_trackers
+                                if not is_pack_submission:
+                                    logger.info(f"[cyan]Submitting episode NZB {index}/{len(indexer_metas)}: {Path(meta_usenet.nzb_path).name}[/cyan]")
+                                    if submission_trackers:
+                                        await TrackerStatusManager(config=config).process_all_trackers(meta_usenet)
+                                        submission_trackers = [
+                                            tracker
+                                            for tracker in submission_trackers
+                                            if cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker, {})).get("upload", False)
+                                        ]
+                                        meta_usenet.trackers = submission_trackers
+                                        screenshot_trackers = [
+                                            tracker for tracker in submission_trackers if getattr(tracker_class_map.get(tracker.upper()), "supports_screenshots", False)
+                                        ]
+                                        if screenshot_trackers and meta_usenet.screens:
+                                            try:
+                                                await prepare_usenet_episode_screenshots(meta_usenet, config)
+                                            except Exception as screenshot_error:
+                                                logger.error(f"[red]{meta_usenet.name}: episode screenshot preparation failed: {screenshot_error}[/red]")
+                                                for tracker in screenshot_trackers:
+                                                    status = meta_usenet.tracker_status.setdefault(tracker.upper(), {})
+                                                    status["upload"] = True
+                                                    status["upload_success"] = False
+                                                    status["status_message"] = f"data error: episode screenshots failed: {screenshot_error}"
+                                                submission_trackers = [tracker for tracker in submission_trackers if tracker not in screenshot_trackers]
+                                                meta_usenet.trackers = submission_trackers
+                                else:
+                                    if len(indexer_metas) > 1:
+                                        logger.info(f"[cyan]Submitting season NZB {index}/{len(indexer_metas)}: {Path(meta_usenet.nzb_path).name}[/cyan]")
+                                if submission_trackers:
+                                    await process_trackers(
+                                        meta_usenet,
+                                        config,
+                                        client,
+                                        list(api_trackers),
+                                        tracker_class_map,
+                                        list(http_trackers),
+                                        list(other_api_trackers),
+                                        upload_target="usenet indexer",
+                                    )
+                                    accumulate_upload_durations(meta, meta_usenet, submission_trackers)
+                                    if is_pack_submission:
+                                        for tracker in submission_trackers:
+                                            meta.tracker_status.setdefault(tracker.upper(), {}).update(cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker, {})))
+                                elif is_pack_submission:
+                                    logger.info("[yellow]Skipping the season NZB for indexers selected by --usenet-episodes-only.[/yellow]")
+                                if not is_pack_submission:
+                                    episode_results: list[str] = []
+                                    for tracker in episode_usenet_trackers:
+                                        tracker_key = tracker.upper()
+                                        episode_status = cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker_key, {}))
+                                        if episode_status.get("upload", False) and not episode_status.get("upload_success", False):
+                                            failed_episode_nzbs[tracker_key].append(Path(meta_usenet.nzb_path).name)
+                                            episode_results.append(f"{tracker_key}=failed")
+                                        elif episode_status.get("upload_success", False):
+                                            uploaded_episode_counts[tracker_key] += 1
+                                            episode_results.append(f"{tracker_key}=uploaded")
+                                        elif episode_status.get("dupe", False):
+                                            duplicate_episode_counts[tracker_key] += 1
+                                            episode_results.append(f"{tracker_key}=duplicate")
+                                        else:
+                                            skipped_episode_counts[tracker_key] += 1
+                                            episode_results.append(f"{tracker_key}=skipped")
+                                    episode_report.append((Path(meta_usenet.nzb_path).stem, episode_results))
+                                    logger.info(f"[bold cyan]Episode result:[/bold cyan] {Path(meta_usenet.nzb_path).stem} — {', '.join(episode_results)}")
+
+                            apply_episode_upload_summary(
+                                meta,
+                                failed_episode_nzbs,
+                                uploaded_episode_counts,
+                                duplicate_episode_counts,
+                                skipped_episode_counts,
+                                episodes_only_trackers,
+                            )
+                            if episode_report:
+                                logger.info("[bold cyan]Pesto episode upload summary:[/bold cyan]")
+                                for episode_name, results in episode_report:
+                                    logger.info(f"  [cyan]{episode_name}[/cyan]: {', '.join(results)}")
+                    else:
+                        logger.info("[bold red]Usenet upload failed.[/bold red]")
+                        # Only indexers that were to get the NZB failed; duplicates and skips keep their result
+                        mark_usenet_post_failed(meta.tracker_status, [*pack_usenet_trackers, *episode_usenet_trackers])
+                except Exception as e:
+                    logger.info(f"[bold red]Error in Usenet upload pipeline: {e}[/bold red]")
+                    import traceback
+
+                    logger.info(traceback.format_exc())
+                    # Same as a missing NZB: a failed result for the indexers that were to get it
+                    mark_usenet_post_failed(
+                        meta.tracker_status,
+                        [*pack_usenet_trackers, *episode_usenet_trackers],
+                        f"data error: Usenet upload failed: {e}",
+                    )
+                finally:
+                    if not meta.debug:
+                        for artifact_dir in episode_artifact_dirs:
+                            try:
+                                if artifact_dir.is_dir():
+                                    await asyncio.to_thread(shutil.rmtree, artifact_dir)
+                            except OSError as cleanup_error:
+                                logger.warning(f"[yellow]Could not clean episode artifacts in '{artifact_dir}': {cleanup_error}[/yellow]")
+            elif has_usenet_trackers:
+                logger.info("[yellow]Skipping NNTP Usenet post because no Usenet indexers passed the upload checks.[/yellow]")
+
+        async def upload_torrent_flow(meta: Meta, torrent_trackers: list[str], bandwidth_control: bool) -> None:
+            if torrent_trackers:
+                meta_torrent = meta.copy()
+                meta_torrent["trackers"] = torrent_trackers
+                # The final queue result is evaluated against ``meta``, not this
+                # per-flow copy, including when both flows run concurrently.
+                meta_torrent.tracker_status = meta.tracker_status
+                await process_trackers(
+                    meta_torrent,
+                    config,
+                    client,
+                    list(api_trackers),
+                    tracker_class_map,
+                    list(http_trackers),
+                    list(other_api_trackers),
+                    bandwidth_control=bandwidth_control,
+                )
+                accumulate_upload_durations(meta, meta_torrent, torrent_trackers)
+
+        async def wait_before_usenet_upload(meta: Meta = meta) -> None:
+            logger.info("\n[yellow]Checking bandwidth before starting Usenet upload...[/yellow]")
+            try:
+                waiter = Wait(config)
+                bw_thresh = meta.qbit_bandwidth_threshold or config["DEFAULT"].get("qbit_bandwidth_threshold", 0)
+                bw_time = meta.qbit_bandwidth_time or config["DEFAULT"].get("qbit_bandwidth_time", 0)
+                try:
+                    bw_thresh = int(bw_thresh)
+                    bw_time = int(bw_time)
+                except (ValueError, TypeError) as e:
+                    logger.info(f"[red]Invalid bandwidth settings: {e}, skipping bandwidth wait before Usenet upload.[/red]")
+                    bw_thresh = 0
+                    bw_time = 0
+                if bw_thresh > 0 and bw_time > 0:
+                    await waiter.wait_for_bandwidth(bw_thresh, bw_time)
+                else:
+                    logger.info("[yellow]Bandwidth control threshold or time is 0 or not configured. Skipping bandwidth check.[/yellow]")
+            except Exception as e:
+                logger.info(f"[red]Error initializing bandwidth check: {e}, skipping bandwidth wait before Usenet upload.[/red]")
+
+        upload_order = meta.upload_order or config["DEFAULT"].get("upload_order", "concurrent")
+        upload_order = upload_order.strip().lower() if isinstance(upload_order, str) else "concurrent"
+        qbit_bandwidth_control = parse_bool(meta.qbit_bandwidth_control) or parse_bool(config["DEFAULT"].get("qbit_bandwidth_control", False))
+        qbit_bandwidth_control_after_usenet = parse_bool(meta.qbit_bandwidth_control_after_usenet) or parse_bool(
+            config["DEFAULT"].get("qbit_bandwidth_control_after_usenet", False)
+        )
+
+        async def run_usenet_flow(
+            meta: Meta = meta,
+            selected_usenet_trackers: list[str] = usenet_trackers,
+            episode_usenet_trackers: list[str] = episode_usenet_trackers,
+            eligible_usenet_trackers: list[str] = eligible_usenet_trackers,
+            need_usenet_post: bool = need_usenet_post,
+            has_usenet_trackers: bool = bool(usenet_trackers),
+            pesto_season_enabled: bool = pesto_season_active,
+        ) -> None:
+            await upload_usenet_flow(
+                meta,
+                selected_usenet_trackers,
+                episode_usenet_trackers,
+                eligible_usenet_trackers,
+                need_usenet_post,
+                has_usenet_trackers,
+                pesto_season_enabled,
+            )
+
+        async def run_torrent_flow(
+            bandwidth_control: bool,
+            meta: Meta = meta,
+            torrent_trackers: list[str] = torrent_trackers,
+        ) -> None:
+            await upload_torrent_flow(meta, torrent_trackers, bandwidth_control)
+
+        # --upload-at and --upload-interval wait here, after preparation and
+        # outside the shared bandwidth slot, so other runs are not blocked.
+        has_torrent_upload = any(
+            cast(Mapping[str, Any], meta.tracker_status.get(tracker.replace(" ", "").upper().strip(), {})).get("upload", False)
+            for tracker in torrent_trackers
+            if tracker.replace(" ", "").upper().strip() != "MANUAL"
+        )
+        if (has_torrent_upload or need_usenet_post) and await wait_before_upload(meta, config, pacer):
+            meta.upload_waited = True
+
+        await run_upload_order(
+            upload_order,
+            run_usenet_flow,
+            run_torrent_flow,
+            wait_before_usenet_upload,
+            bandwidth_control=qbit_bandwidth_control,
+            bandwidth_control_after_usenet=qbit_bandwidth_control_after_usenet,
+            has_usenet_upload=need_usenet_post,
+            has_torrent_trackers=bool(torrent_trackers),
+        )
+        if pacer is not None:
+            pacer.record(meta)
+        webui_events.stage("upload", "done")
+        if config["DEFAULT"].get("cross_seeding", True):
+            await process_cross_seeds(meta)
+
+
 async def do_the_thing(base_dir: str) -> None:
     webui_roots = subprocess_roots()
     if webui_roots is not None:
         validate_argument_paths(sys.argv[2:], webui_roots)
     from src.api_key_expiry import reset_api_key_expiry_warnings
-    from src.stats import accumulate_upload_durations, configure_stats, record_completed_item_stats_async, record_event_async, record_release_profile_async, set_stats_context
+    from src.stats import (
+        begin_item_timing,
+        configure_stats,
+        install_metadata_api_tracking,
+        item_elapsed_ms,
+        observe_run_event,
+        record_completed_item_stats_async,
+        record_event_async,
+        record_item_timings_async,
+        record_release_profile_async,
+        set_stats_context,
+        stats_collection_enabled,
+    )
 
     reset_api_key_expiry_warnings()
     load_heavy_globals()
@@ -2473,10 +3009,10 @@ async def do_the_thing(base_dir: str) -> None:
     try:
         import importlib
 
-        import data.config as _cfg_mod  # may already be cached
+        _cfg_mod = importlib.import_module("data.config")
 
         importlib.reload(_cfg_mod)
-        _reloaded = _cfg_mod.config  # may raise AttributeError
+        _reloaded = getattr(_cfg_mod, "config", None)
         if not isinstance(_reloaded, dict):
             raise TypeError(f"Expected dict, got {type(_reloaded).__name__}")
         config.clear()
@@ -2485,26 +3021,13 @@ async def do_the_thing(base_dir: str) -> None:
         logger.warning(f"[yellow]Warning: could not reload config from disk: {exc}[/yellow]")
 
     configure_stats(config)
-
-    from src.prowlarr import ProwlarrError, apply_prowlarr_credentials, configured_prowlarr, fetch_prowlarr_credentials
-
-    if prowlarr_connection := configured_prowlarr(config):
-        prowlarr_started = time.monotonic()
-        try:
-            report = await asyncio.to_thread(
-                fetch_prowlarr_credentials,
-                prowlarr_connection[0],
-                prowlarr_connection[1],
-                set(tracker_class_map),
-            )
-            applied = apply_prowlarr_credentials(config, report)
-            await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="success", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
-            logger.debug(f"[green]Prowlarr supplied fallback credentials for {len(applied)} tracker(s).[/green]")
-        except ProwlarrError as exc:
-            await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="error", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
-            logger.warning(f"[yellow]Prowlarr credential fallback unavailable: {exc}[/yellow]")
-
-    await asyncio.sleep(0.1)  # Ensure it's not racing
+    if stats_collection_enabled(config):
+        install_metadata_api_tracking()
+        webui_events.add_listener(observe_run_event)
+    upload_history.configure_history(config)
+    if upload_history.history_enabled(config):
+        webui_events.add_listener(upload_history.observe_run_event)
+        webui_events.add_detail_listener(upload_history.observe_detail)
 
     tmp_dir = Path(base_dir) / "tmp"
     if not Path(tmp_dir).exists():
@@ -2528,7 +3051,7 @@ async def do_the_thing(base_dir: str) -> None:
             if os.name != "nt":
                 Path(subdir_path).chmod(0o700)
 
-    meta = Meta()
+    meta: Meta = Meta()
     try:
         remaining_args, pasted_paths = read_paths_from_stdin(sys.argv[1:], sys.stdin)
     except ValueError as exc:
@@ -2552,8 +3075,32 @@ async def do_the_thing(base_dir: str) -> None:
         else:
             break
 
+    from src.prowlarr import ProwlarrError, apply_prowlarr_credentials, configured_prowlarr, fetch_prowlarr_credentials
+
+    # Both are network round trips that do not depend on each other. They run
+    # after stdin is read, so a paste prompt never waits on them.
+    update_check = asyncio.create_task(update_notification())
+    try:
+        if prowlarr_connection := configured_prowlarr(config):
+            prowlarr_started = time.monotonic()
+            try:
+                report = await asyncio.to_thread(
+                    fetch_prowlarr_credentials,
+                    prowlarr_connection[0],
+                    prowlarr_connection[1],
+                    set(tracker_class_map),
+                )
+                applied = apply_prowlarr_credentials(config, report)
+                await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="success", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
+                logger.debug(f"[green]Prowlarr supplied fallback credentials for {len(applied)} tracker(s).[/green]")
+            except ProwlarrError as exc:
+                await record_event_async("api", service="prowlarr", operation="credential_sync", outcome="error", duration_ms=(time.monotonic() - prowlarr_started) * 1000)
+                logger.warning(f"[yellow]Prowlarr credential fallback unavailable: {exc}[/yellow]")
+    finally:
+        current_version = await update_check
+
     meta.ua_name = "Upload-Assistant"
-    meta.current_version = await update_notification()
+    meta.current_version = current_version
 
     signature = f"Shared with {meta.ua_name}"
     if meta.current_version:
@@ -2741,6 +3288,7 @@ async def do_the_thing(base_dir: str) -> None:
 
         processed_files_count = 0
         skipped_files_count = 0
+        upload_pacer = UploadPacer()
         base_meta = meta.copy()
 
         for item_number, queue_item in enumerate(queue_list, start=1):
@@ -2805,6 +3353,8 @@ async def do_the_thing(base_dir: str) -> None:
                 meta.path = path
                 meta.uuid = ""
                 set_stats_context(debug=bool(meta.debug), category="")
+                begin_item_timing()
+                upload_history.begin_item()
                 await record_event_async("item", operation="started", outcome="success")
                 _publish_webui_preview_target(path)
                 webui_events.begin_item(path, item_number, total_files)
@@ -2850,24 +3400,41 @@ async def do_the_thing(base_dir: str) -> None:
 
             try:
                 meta_success = await process_meta(meta, base_dir)
+            except Exception:
+                webui_events.fail_active_stage()
+                # The error ends the run, so keep the stage times measured so far.
+                with contextlib.suppress(Exception):
+                    await record_item_timings_async()
+                await upload_history.record_item_async(meta, tracker_class_map, outcome="error", reason="exception")
+                raise
             except BaseException:
                 webui_events.fail_active_stage()
                 raise
             finally:
                 await cancel_and_drain_early_artifact_tasks(meta.uuid)
             if not meta_success:
-                # A skip is the user's choice, not a failure: no red stage, no error.
-                outcome = "no_upload" if meta.skipped_by_user else "error"
-                if not meta.skipped_by_user:
+                # A skip by the user or for an unsupported release is not a failure: no red stage, no error.
+                skipped = meta.skipped_by_user or meta.skipped_unsupported
+                outcome = "no_upload" if skipped else "error"
+                if not skipped:
                     webui_events.fail_active_stage()
                 set_stats_context(debug=bool(meta.debug), category=str(meta.category or ""))
-                await record_event_async("item", operation="completed", outcome=outcome)
+                # Keep processed volume consistent with the release profile record below.
+                await record_event_async("item", operation="completed", outcome=outcome, bytes_count=max(0, int(meta.source_size or 0)), duration_ms=item_elapsed_ms())
                 await record_release_profile_async(meta, outcome)
+                await record_item_timings_async()
+                await upload_history.record_item_async(
+                    meta,
+                    tracker_class_map,
+                    outcome="skipped" if skipped else "error",
+                    reason="skipped_by_user" if meta.skipped_by_user else "unsupported" if meta.skipped_unsupported else "",
+                )
                 if "queue" in meta and meta.queue is not None:
                     processed_files_count += 1
                     skipped_files_count += 1
                     logger.info(f"[cyan]Processed {processed_files_count}/{total_files} files with {skipped_files_count} skipped uploading.\n\n")
-                    if log_file and (not meta.debug or "debug" in Path(log_file).name):
+                    # Unsupported releases stay unprocessed so a later version can check them.
+                    if log_file and not meta.skipped_unsupported and (not meta.debug or "debug" in Path(log_file).name):
                         if meta.site_upload_queue:
                             await QueueManager.save_processed_path(log_file, current_item_path)
                         else:
@@ -2897,31 +3464,6 @@ async def do_the_thing(base_dir: str) -> None:
 
             else:
                 meta = meta
-                if meta.were_trumping:
-                    trump_trackers = [t for t in cast(list[Any], meta.trackers) if isinstance(t, str)]
-                    logger.info("[yellow]Checking for existing trump reports.....")
-                    tracker_status = cast(dict[str, dict[str, Any]], meta.tracker_status or {})
-                    trumping_trackers: list[str] = []
-                    for tracker in trump_trackers:
-                        is_trumping = await tracker_setup.process_trumpables(meta, tracker=tracker)
-                        skip_upload_trackers = set(meta.skip_upload_trackers or [])
-
-                        # Apply any per-tracker skip decisions made during trumpable processing
-
-                        if skip_upload_trackers:
-                            for t in skip_upload_trackers:
-                                per_tracker = tracker_status.setdefault(t, {})
-                                per_tracker["upload"] = False
-                                per_tracker["skipped"] = True
-
-                            meta.trackers = [t for t in meta.trackers if t not in skip_upload_trackers]
-                            logger.debug(f"[yellow]Skipping trackers due to trump report selection: {', '.join(sorted(skip_upload_trackers))}[/yellow]")
-                            if not meta.trackers:
-                                logger.info("[bold red]No trackers left to upload after trump checking.[/bold red]")
-                        if is_trumping and not skip_upload_trackers.__contains__(tracker):
-                            trumping_trackers.append(tracker)
-
-                    meta.trumping_trackers = trumping_trackers
 
                 # allowing the skip uploading feature to only apply when double dupe checking is enabled
                 successful_trackers = 10
@@ -2940,8 +3482,8 @@ async def do_the_thing(base_dir: str) -> None:
                         tracker_status = tracker_status_map.get(tracker, {})
                         if tracker_status.get("upload") is not True:
                             logger.debug(f"[yellow]{tracker} was previously marked to skip upload. Skipping double dupe check.[/yellow]")
+                            # Its status stays, so the results and duplicate alerts still report it
                             trackers_list.remove(tracker)
-                            tracker_status_map.pop(tracker, None)
                             continue
 
                     if trackers_list:
@@ -2955,321 +3497,49 @@ async def do_the_thing(base_dir: str) -> None:
                 except ValueError, TypeError:
                     skip_uploading_int = 0
 
-                if successful_trackers < skip_uploading_int and not meta.debug:
-                    logger.info(f"[red]Not enough successful trackers ({successful_trackers}/{skip_uploading_int}). No uploads being processed.[/red]")
-                    webui_events.stage("upload", "skip")
-                else:
-                    webui_events.stage("upload", "start")
-                    trackers_upper = [(t).upper() for t in meta.trackers]
-                    # Partition trackers into torrent trackers and Usenet indexers
-                    torrent_trackers: list[str] = []
-                    usenet_trackers: list[str] = []
-                    for tracker in meta.trackers:
-                        t_upper = (tracker).upper().strip()
-                        if t_upper == "USENET":
-                            continue
-                        tracker_class = tracker_class_map.get(t_upper)
-                        if tracker_class and getattr(tracker_class, "is_usenet", False):
-                            usenet_trackers.append(tracker)
-                            continue
-                        torrent_trackers.append(tracker)
+                await _execute_upload_flows(
+                    meta,
+                    config,
+                    client,
+                    tracker_class_map,
+                    list(api_trackers),
+                    list(http_trackers),
+                    list(other_api_trackers),
+                    successful_trackers,
+                    skip_uploading_int,
+                    upload_pacer,
+                )
+                if "queue" in meta and meta.queue is not None:
+                    processed_files_count += 1
+                    tracker_statuses: list[Mapping[str, Any]] = [status for status in meta.tracker_status.values() if isinstance(status, Mapping)]
+                    upload_succeeded = any(status.get("upload_success") is True for status in tracker_statuses)
 
-                    explicit_usenet_post = "USENET" in trackers_upper or meta.usenet
-                    eligible_usenet_trackers = [tracker for tracker in usenet_trackers if cast(Mapping[str, Any], meta.tracker_status.get(tracker, {})).get("upload", False)]
-                    from src.usenetcreate import select_usenet_episode_indexers
-
-                    requested_episode_only_trackers = {tracker.strip().upper() for tracker in meta.usenet_episodes_only if tracker.strip()}
-                    episode_usenet_trackers = select_usenet_episode_indexers(usenet_trackers, meta.tracker_status, requested_episode_only_trackers)
-                    usenet_cfg = config.get("USENET", {})
-                    pesto_season_active = (
-                        str(usenet_cfg.get("usenet_uploader", "nyuu")).lower() == "pesto"
-                        and bool(usenet_cfg.get("pesto_season_upload", False))
-                        and meta.category == "TV"
-                        and bool(meta.tv_pack)
-                        and bool(meta.path)
-                        and Path(meta.path).is_dir()
-                    )
-                    need_usenet_post = explicit_usenet_post or len(eligible_usenet_trackers) > 0 or (pesto_season_active and bool(episode_usenet_trackers))
-
-                    async def upload_usenet_flow(
-                        meta: Meta,
-                        selected_usenet_trackers: list[str],
-                        episode_usenet_trackers: list[str],
-                        pack_usenet_trackers: list[str],
-                        need_usenet_post: bool,
-                        has_usenet_trackers: bool,
-                        pesto_season_enabled: bool,
-                    ) -> None:
-                        if need_usenet_post:
-                            from src.usenetcreate import (
-                                apply_episode_upload_summary,
-                                build_usenet_indexer_metas,
-                                prepare_and_upload_usenet,
-                                prepare_usenet_episode_screenshots,
-                                select_usenet_indexers_for_submission,
-                            )
-
-                            episode_artifact_dirs: set[Path] = set()
-                            try:
-                                episodes_only_trackers = {tracker.strip().upper() for tracker in meta.usenet_episodes_only if tracker.strip()}
-                                if episodes_only_trackers:
-                                    selected_tracker_names = {tracker.strip().upper() for tracker in selected_usenet_trackers}
-                                    unknown_trackers = episodes_only_trackers - selected_tracker_names
-                                    if unknown_trackers:
-                                        raise ValueError(
-                                            f"--usenet-episodes-only contains indexers that are not selected for this upload: {', '.join(sorted(unknown_trackers))}"
-                                        )
-                                    if not pesto_season_enabled:
-                                        raise ValueError("--usenet-episodes-only requires an active Pesto season-pack upload")
-
-                                nzb_path = await prepare_and_upload_usenet(meta, config)
-                                if nzb_path:
-                                    meta.nzb_path = nzb_path
-                                    logger.info("[bold green]Usenet upload completed successfully!")
-                                    if selected_usenet_trackers:
-                                        nzb_paths = meta.usenet_nzb_paths or [str(nzb_path)]
-                                        indexer_metas = await build_usenet_indexer_metas(
-                                            meta,
-                                            nzb_paths,
-                                            episode_usenet_trackers,
-                                            meta.usenet_pack_nzb_path,
-                                        )
-                                        if meta.tv_pack:
-                                            logger.info(f"[yellow]Processing {len(indexer_metas)} NZB upload(s) to Usenet indexers: {', '.join(selected_usenet_trackers)}.....")
-                                        failed_episode_nzbs: dict[str, list[str]] = {tracker.upper(): [] for tracker in episode_usenet_trackers}
-                                        uploaded_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
-                                        duplicate_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
-                                        skipped_episode_counts: dict[str, int] = {tracker.upper(): 0 for tracker in episode_usenet_trackers}
-                                        episode_report: list[tuple[str, list[str]]] = []
-                                        for index, meta_usenet in enumerate(indexer_metas, start=1):
-                                            is_pack_submission = meta_usenet.usenet_is_pack
-                                            if not is_pack_submission:
-                                                episode_artifact_dirs.add(Path(meta_usenet.base_dir) / "tmp" / meta_usenet.uuid)
-                                            submission_trackers = select_usenet_indexers_for_submission(
-                                                pack_usenet_trackers if is_pack_submission else episode_usenet_trackers,
-                                                episodes_only_trackers,
-                                                is_pack=is_pack_submission,
-                                            )
-                                            meta_usenet["trackers"] = submission_trackers
-                                            if not is_pack_submission:
-                                                logger.info(f"[cyan]Submitting episode NZB {index}/{len(indexer_metas)}: {Path(meta_usenet.nzb_path).name}[/cyan]")
-                                                if submission_trackers:
-                                                    await TrackerStatusManager(config=config).process_all_trackers(meta_usenet)
-                                                    submission_trackers = [
-                                                        tracker
-                                                        for tracker in submission_trackers
-                                                        if cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker, {})).get("upload", False)
-                                                    ]
-                                                    meta_usenet.trackers = submission_trackers
-                                                    screenshot_trackers = [
-                                                        tracker
-                                                        for tracker in submission_trackers
-                                                        if getattr(tracker_class_map.get(tracker.upper()), "supports_screenshots", False)
-                                                    ]
-                                                    if screenshot_trackers and meta_usenet.screens:
-                                                        try:
-                                                            await prepare_usenet_episode_screenshots(meta_usenet, config)
-                                                        except Exception as screenshot_error:
-                                                            logger.error(f"[red]{meta_usenet.name}: episode screenshot preparation failed: {screenshot_error}[/red]")
-                                                            for tracker in screenshot_trackers:
-                                                                status = meta_usenet.tracker_status.setdefault(tracker.upper(), {})
-                                                                status["upload"] = True
-                                                                status["upload_success"] = False
-                                                                status["status_message"] = f"data error: episode screenshots failed: {screenshot_error}"
-                                                            submission_trackers = [tracker for tracker in submission_trackers if tracker not in screenshot_trackers]
-                                                            meta_usenet.trackers = submission_trackers
-                                            else:
-                                                if len(indexer_metas) > 1:
-                                                    logger.info(f"[cyan]Submitting season NZB {index}/{len(indexer_metas)}: {Path(meta_usenet.nzb_path).name}[/cyan]")
-                                            if submission_trackers:
-                                                await process_trackers(
-                                                    meta_usenet,
-                                                    config,
-                                                    client,
-                                                    list(api_trackers),
-                                                    tracker_class_map,
-                                                    list(http_trackers),
-                                                    list(other_api_trackers),
-                                                    upload_target="usenet indexer",
-                                                )
-                                                accumulate_upload_durations(meta, meta_usenet, submission_trackers)
-                                                if is_pack_submission:
-                                                    for tracker in submission_trackers:
-                                                        meta.tracker_status.setdefault(tracker.upper(), {}).update(
-                                                            cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker, {}))
-                                                        )
-                                            elif is_pack_submission:
-                                                logger.info("[yellow]Skipping the season NZB for indexers selected by --usenet-episodes-only.[/yellow]")
-                                            if not is_pack_submission:
-                                                episode_results: list[str] = []
-                                                for tracker in episode_usenet_trackers:
-                                                    tracker_key = tracker.upper()
-                                                    episode_status = cast(Mapping[str, Any], meta_usenet.tracker_status.get(tracker_key, {}))
-                                                    if episode_status.get("upload", False) and not episode_status.get("upload_success", False):
-                                                        failed_episode_nzbs[tracker_key].append(Path(meta_usenet.nzb_path).name)
-                                                        episode_results.append(f"{tracker_key}=failed")
-                                                    elif episode_status.get("upload_success", False):
-                                                        uploaded_episode_counts[tracker_key] += 1
-                                                        episode_results.append(f"{tracker_key}=uploaded")
-                                                    elif episode_status.get("dupe", False):
-                                                        duplicate_episode_counts[tracker_key] += 1
-                                                        episode_results.append(f"{tracker_key}=duplicate")
-                                                    else:
-                                                        skipped_episode_counts[tracker_key] += 1
-                                                        episode_results.append(f"{tracker_key}=skipped")
-                                                episode_report.append((Path(meta_usenet.nzb_path).stem, episode_results))
-                                                logger.info(f"[bold cyan]Episode result:[/bold cyan] {Path(meta_usenet.nzb_path).stem} — {', '.join(episode_results)}")
-
-                                        apply_episode_upload_summary(
-                                            meta,
-                                            failed_episode_nzbs,
-                                            uploaded_episode_counts,
-                                            duplicate_episode_counts,
-                                            skipped_episode_counts,
-                                            episodes_only_trackers,
-                                        )
-                                        if episode_report:
-                                            logger.info("[bold cyan]Pesto episode upload summary:[/bold cyan]")
-                                            for episode_name, results in episode_report:
-                                                logger.info(f"  [cyan]{episode_name}[/cyan]: {', '.join(results)}")
-                                else:
-                                    logger.info("[bold red]Usenet upload failed.[/bold red]")
-                                    status_map = meta.tracker_status
-                                    for t in selected_usenet_trackers:
-                                        status_map.setdefault(t, {})["status_message"] = "data error: Usenet upload failed, NZB missing"
-                                        status_map[t]["upload"] = False
-                            except Exception as e:
-                                logger.info(f"[bold red]Error in Usenet upload pipeline: {e}[/bold red]")
-                                import traceback
-
-                                logger.info(traceback.format_exc())
-                                status_map = meta.tracker_status
-                                for t in selected_usenet_trackers:
-                                    status_map.setdefault(t, {})["status_message"] = f"data error: Usenet upload failed: {e}"
-                                    status_map[t]["upload"] = False
-                            finally:
-                                if not meta.debug:
-                                    for artifact_dir in episode_artifact_dirs:
-                                        try:
-                                            if artifact_dir.is_dir():
-                                                await asyncio.to_thread(shutil.rmtree, artifact_dir)
-                                        except OSError as cleanup_error:
-                                            logger.warning(f"[yellow]Could not clean episode artifacts in '{artifact_dir}': {cleanup_error}[/yellow]")
-                        elif has_usenet_trackers:
-                            logger.info("[yellow]Skipping NNTP Usenet post because no Usenet indexers passed the upload checks.[/yellow]")
-
-                    async def upload_torrent_flow(meta: Meta, torrent_trackers: list[str], bandwidth_control: bool) -> None:
-                        if torrent_trackers:
-                            meta_torrent = meta.copy()
-                            meta_torrent["trackers"] = torrent_trackers
-                            # The final queue result is evaluated against ``meta``, not this
-                            # per-flow copy, including when both flows run concurrently.
-                            meta_torrent.tracker_status = meta.tracker_status
-                            await process_trackers(
-                                meta_torrent,
-                                config,
-                                client,
-                                list(api_trackers),
-                                tracker_class_map,
-                                list(http_trackers),
-                                list(other_api_trackers),
-                                bandwidth_control=bandwidth_control,
-                            )
-                            accumulate_upload_durations(meta, meta_torrent, torrent_trackers)
-
-                    async def wait_before_usenet_upload(meta: Meta = meta) -> None:
-                        logger.info("\n[yellow]Checking bandwidth before starting Usenet upload...[/yellow]")
-                        try:
-                            waiter = Wait(config)
-                            bw_thresh = meta.qbit_bandwidth_threshold or config["DEFAULT"].get("qbit_bandwidth_threshold", 0)
-                            bw_time = meta.qbit_bandwidth_time or config["DEFAULT"].get("qbit_bandwidth_time", 0)
-                            try:
-                                bw_thresh = int(bw_thresh)
-                                bw_time = int(bw_time)
-                            except (ValueError, TypeError) as e:
-                                logger.info(f"[red]Invalid bandwidth settings: {e}, skipping bandwidth wait before Usenet upload.[/red]")
-                                bw_thresh = 0
-                                bw_time = 0
-                            if bw_thresh > 0 and bw_time > 0:
-                                await waiter.wait_for_bandwidth(bw_thresh, bw_time)
-                            else:
-                                logger.info("[yellow]Bandwidth control threshold or time is 0 or not configured. Skipping bandwidth check.[/yellow]")
-                        except Exception as e:
-                            logger.info(f"[red]Error initializing bandwidth check: {e}, skipping bandwidth wait before Usenet upload.[/red]")
-
-                    upload_order = meta.upload_order or config["DEFAULT"].get("upload_order", "concurrent")
-                    upload_order = upload_order.strip().lower() if isinstance(upload_order, str) else "concurrent"
-                    qbit_bandwidth_control = parse_bool(meta.qbit_bandwidth_control) or parse_bool(config["DEFAULT"].get("qbit_bandwidth_control", False))
-                    qbit_bandwidth_control_after_usenet = parse_bool(meta.qbit_bandwidth_control_after_usenet) or parse_bool(
-                        config["DEFAULT"].get("qbit_bandwidth_control_after_usenet", False)
-                    )
-
-                    async def run_usenet_flow(
-                        meta: Meta = meta,
-                        selected_usenet_trackers: list[str] = usenet_trackers,
-                        episode_usenet_trackers: list[str] = episode_usenet_trackers,
-                        eligible_usenet_trackers: list[str] = eligible_usenet_trackers,
-                        need_usenet_post: bool = need_usenet_post,
-                        has_usenet_trackers: bool = bool(usenet_trackers),
-                        pesto_season_enabled: bool = pesto_season_active,
-                    ) -> None:
-                        await upload_usenet_flow(
-                            meta,
-                            selected_usenet_trackers,
-                            episode_usenet_trackers,
-                            eligible_usenet_trackers,
-                            need_usenet_post,
-                            has_usenet_trackers,
-                            pesto_season_enabled,
-                        )
-
-                    async def run_torrent_flow(
-                        bandwidth_control: bool,
-                        meta: Meta = meta,
-                        torrent_trackers: list[str] = torrent_trackers,
-                    ) -> None:
-                        await upload_torrent_flow(meta, torrent_trackers, bandwidth_control)
-
-                    await run_upload_order(
-                        upload_order,
-                        run_usenet_flow,
-                        run_torrent_flow,
-                        wait_before_usenet_upload,
-                        bandwidth_control=qbit_bandwidth_control,
-                        bandwidth_control_after_usenet=qbit_bandwidth_control_after_usenet,
-                        has_usenet_upload=need_usenet_post,
-                        has_torrent_trackers=bool(torrent_trackers),
-                    )
-                    webui_events.stage("upload", "done")
-                    if config["DEFAULT"].get("cross_seeding", True):
-                        await process_cross_seeds(meta)
-
-                    if "queue" in meta and meta.queue is not None:
-                        processed_files_count += 1
-                        tracker_statuses = [status for status in meta.tracker_status.values() if isinstance(status, Mapping)]
-                        upload_succeeded = any(status.get("upload_success") is True for status in tracker_statuses)
-
-                        if not upload_succeeded and not meta.debug:
-                            skipped_files_count += 1
-                            logger.info(f"[yellow]Processed {processed_files_count}/{total_files} files; no tracker upload succeeded.[/yellow]")
-                        elif meta.debug:
-                            logger.info(f"[cyan]Processed {processed_files_count}/{total_files} files in debug mode; no tracker upload was attempted.[/cyan]")
-                        elif "limit_queue" in meta and meta.limit_queue > 0:
-                            logger.info(f"[cyan]Successfully uploaded {processed_files_count - skipped_files_count} of {meta.limit_queue} in limit with {total_files} files.")
+                    if not upload_succeeded and not meta.debug:
+                        skipped_files_count += 1
+                        logger.info(f"[yellow]Processed {processed_files_count}/{total_files} files; no tracker upload succeeded.[/yellow]")
+                    elif meta.debug:
+                        logger.info(f"[cyan]Processed {processed_files_count}/{total_files} files in debug mode; no tracker upload was attempted.[/cyan]")
+                    elif "limit_queue" in meta and meta.limit_queue > 0:
+                        logger.info(f"[cyan]Successfully uploaded {processed_files_count - skipped_files_count} of {meta.limit_queue} in limit with {total_files} files.")
+                    else:
+                        logger.info(f"[cyan]Successfully uploaded {processed_files_count - skipped_files_count}/{total_files} files.")
+                    if log_file and (not meta.debug or "debug" in Path(log_file).name):
+                        if meta.site_upload_queue:
+                            await QueueManager.save_processed_path(log_file, current_item_path)
                         else:
-                            logger.info(f"[cyan]Successfully uploaded {processed_files_count - skipped_files_count}/{total_files} files.")
-                        if log_file and (not meta.debug or "debug" in Path(log_file).name):
-                            if meta.site_upload_queue:
-                                await QueueManager.save_processed_path(log_file, current_item_path)
-                            else:
-                                await save_processed_file(log_file, current_item_path)
+                            await save_processed_file(log_file, current_item_path)
 
             finish_time = time.time()
             logger.debug(f"Uploads processed in {finish_time - start_time:.4f} seconds")
 
-            for tracker in meta.trumping_trackers:
-                logger.info(f"[yellow]Submitting trumpable report to {tracker}.....")
-                await tracker_setup.make_trumpable_report(meta, tracker)
+            for tracker, reported in (await trump_reports.submit_reports(meta, config, tracker_class_map)).items():
+                await record_event_async(
+                    "post_upload",
+                    service="trump_report",
+                    operation="submitted",
+                    outcome="success" if reported else "error",
+                    destination=str(tracker).replace(" ", "").upper(),
+                )
 
             find_requests = config["DEFAULT"].get("search_requests", False) if meta.search_requests is None else meta.search_requests
             if find_requests and meta.trackers not in ([], None, "") and not (meta.site_check and not meta.is_disc):
@@ -3281,16 +3551,23 @@ async def do_the_thing(base_dir: str) -> None:
                     trackers = [t for t in cast(list[Any], meta.trackers) if isinstance(t, str)]
                     logger.debug(f"[cyan]Using trackers for request search: {trackers}[/cyan]")
                 webui_events.stage("requests", "start")
-                await tracker_setup.tracker_request(meta, trackers)
+                try:
+                    await tracker_setup.tracker_request(meta, trackers)
+                except Exception:
+                    webui_events.stage("requests", "fail")
+                    raise
                 webui_events.stage("requests", "done")
 
             webui_events.publish_tracker_statuses(meta.tracker_status, final=True)
             webui_events.update_item(artwork=meta)
             # Persist and expose the completed item before user-managed hooks run.
             # Hooks may inspect the final tracker status and files have not yet been cleaned.
+            await upload_history.record_item_async(meta, tracker_class_map)
             await record_completed_item_stats_async(meta, tracker_class_map)
             await write_meta_file(meta)
             _publish_webui_preview_target(cast(str, meta.path or ""), meta.uuid or None)
+            # Queued for a background thread; never delays or fails the upload.
+            notifications.notify_item_finished(meta, config)
             await run_post_upload_hooks(meta, config)
 
             if meta.site_check and "queue" in meta and meta.queue is not None:
@@ -3328,6 +3605,10 @@ async def do_the_thing(base_dir: str) -> None:
 
     except Exception as e:
         webui_events.fail_active_stage()
+        if upload_history.item_active():
+            # The error ends the run after the item was prepared (cross-seeding, an
+            # upload or the request search): keep it, and any finished uploads, in the history.
+            await upload_history.record_item_async(meta, tracker_class_map, reason="exception")
         logger.info(f"[bold red]An unexpected error occurred: {escape(str(e))}[/bold red]")
         if sanitize_meta:
             meta = await Redaction.clean_meta_for_export(meta)
@@ -3409,29 +3690,15 @@ async def process_cross_seeds(meta: Meta) -> None:
 
                 # Search for existing torrents
                 if tracker != "PASSTHEPOPCORN":
-                    if hasattr(tracker_class, "get_additional_checks"):
-                        import inspect
-
-                        if inspect.iscoroutinefunction(tracker_class.get_additional_checks):
-                            should_continue = await tracker_class.get_additional_checks(meta)
-                        else:
-                            should_continue = tracker_class.get_additional_checks(meta)
-                        if not should_continue:
-                            meta.skipping = tracker
-                            return
+                    if not await run_tracker_checks(tracker_class, meta):
+                        meta.skipping = tracker
+                        return
                     dupes = await tracker_class.search_existing(meta)
                 else:
                     ptp = PassThePopcorn(config=config)
-                    if hasattr(ptp, "get_additional_checks"):
-                        import inspect
-
-                        if inspect.iscoroutinefunction(ptp.get_additional_checks):
-                            should_continue = await ptp.get_additional_checks(meta)
-                        else:
-                            should_continue = ptp.get_additional_checks(meta)
-                        if not should_continue:
-                            meta.skipping = tracker
-                            return
+                    if not await run_tracker_checks(ptp, meta):
+                        meta.skipping = tracker
+                        return
                     group_id = meta.ptp_groupid
                     if not group_id and meta.imdb:
                         group_id = await ptp.get_group_by_imdb(meta.imdb)
@@ -3458,6 +3725,15 @@ async def process_cross_seeds(meta: Meta) -> None:
 
     # Filter to only trackers with cross-seed data
     valid_trackers = [tracker for tracker in all_trackers if meta.get(f"{tracker}_cross_seed", None) is not None]
+
+    # A tracker that just received this upload already has its torrent in the
+    # client. The match found there is the release it sits beside or replaces
+    # (a trump), so adding it as a cross-seed would seed the same data twice.
+    tracker_status = cast(dict[str, dict[str, Any]], meta.tracker_status or {})
+    uploaded_trackers = [tracker for tracker in valid_trackers if tracker_status.get(tracker, {}).get("upload_success") is True]
+    if uploaded_trackers:
+        logger.debug(f"[yellow]Skipping cross-seed for trackers uploaded to in this run: {uploaded_trackers}[/yellow]")
+        valid_trackers = [tracker for tracker in valid_trackers if tracker not in uploaded_trackers]
 
     if not valid_trackers:
         logger.debug("[yellow]No trackers found with cross-seed data[/yellow]")
@@ -3490,11 +3766,14 @@ async def process_cross_seeds(meta: Meta) -> None:
             logger.debug(f"[yellow]Invalid cross-seed URL for {tracker}, skipping[/yellow]")
             return
 
-        headers = None
+        headers: dict[str, str] | None = None
         if tracker == "RETROFLIX":
+            trackers_section = config.get("TRACKERS") if _is_str_dict(config) else None
+            tracker_cfg = trackers_section.get(tracker) if _is_str_dict(trackers_section) else None
+            api_key = str(tracker_cfg.get("api_key", "")).strip() if _is_str_dict(tracker_cfg) else ""
             headers = {
                 "accept": "application/json",
-                "Authorization": config["TRACKERS"][tracker]["api_key"].strip(),
+                "Authorization": bearer_authorization(api_key),
             }
 
         if tracker == "ALPHARATIO" and download_url:
@@ -3574,6 +3853,9 @@ async def main() -> None:
     finally:
         with contextlib.suppress(Exception):
             await close_tvdb()
+        # Give queued notifications a short, bounded chance to finish before exit.
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(notifications.flush, config)
 
 
 def run() -> None:

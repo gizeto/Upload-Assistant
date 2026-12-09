@@ -31,10 +31,16 @@ _bencode_bencode = cast(Callable[[Any], bytes], bencode_any.bencode)
 _bencode_bwrite = cast(Callable[[Any, str], None], bencode_any.bwrite)
 
 
+def rtorrent_quote(value: str) -> str:
+    """Quote a value for an rTorrent command string, which otherwise ends at a space."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 class RtorrentClientMixin:
     config: dict[str, Any]
 
-    async def is_valid_torrent(self, meta: Meta, torrent_path: str, torrenthash: str, torrent_client: str, client: dict[str, Any]) -> tuple[bool, str]:
+    async def is_valid_torrent(self, meta: Meta, torrent_path: str | Path, torrenthash: str, torrent_client: str, client: dict[str, Any]) -> tuple[bool, str]:
         raise NotImplementedError
 
     def _extract_tracker_ids_from_comment(self, comment: str) -> dict[str, Any]:
@@ -257,8 +263,9 @@ class RtorrentClientMixin:
         logger.debug(f"[cyan]Final path for rTorrent: {path}")
 
         logger.info("[bold yellow]Adding and starting torrent")
-        rtorrent.load.start_verbose("", fr_file, f"d.directory_base.set={path}")
-        logger.debug(f"[green]rTorrent load start for {fr_file} with d.directory_base.set={path}")
+        directory_command = f"d.directory_base.set={rtorrent_quote(path)}"
+        rtorrent.load.start_verbose("", fr_file, directory_command)
+        logger.debug(f"[green]rTorrent load start for {fr_file} with {directory_command}")
         time.sleep(1)
         # Add labels
         if client.get("rtorrent_label") is not None:
@@ -294,6 +301,9 @@ class RtorrentClientMixin:
                 }
             ]
         else:
+            if Path(datapath).is_file():
+                # A single file in a folder torrent is seeded from its directory.
+                datapath = str(Path(datapath).parent)
             files = cast(list[dict[str, Any]], files_value)
 
         # Prepare resume data
@@ -425,7 +435,7 @@ class RtorrentClientMixin:
 
                 if valid:
                     try:
-                        await TorrentCreator.create_base_from_existing_torrent(resolved_path, meta.base_dir, meta.uuid, meta.source_size)
+                        await TorrentCreator.create_base_from_existing_torrent(resolved_path, meta.base_dir, meta.uuid)
                         logger.debug("[green]Created BASE.torrent from existing torrent")
                     except Exception as e:
                         logger.info(f"[bold red]Error creating BASE.torrent: {e}")

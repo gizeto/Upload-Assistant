@@ -18,6 +18,8 @@ If an earlier automatic update restored options you deliberately removed, restor
 
 `DEFAULT.stats_enabled` controls collection of privacy-preserving daily aggregates for the Web UI Stats workspace. It defaults to `False`; setting it to `True` enables collection and display. Disabling it again hides existing statistics without deleting them.
 
+`DEFAULT.history_enabled` controls the local upload history shown on the Web UI History page. It defaults to `True`. Each processed release is recorded when it finishes, with its name, path, external IDs, every tracker's result and link, and request matches; debug runs are not recorded. Setting it to `False` stops recording without deleting stored entries. `DEFAULT.history_retention_days` deletes entries older than that many days whenever a new one is recorded; `0` (the default) keeps them forever.
+
 ## Config file shape
 
 The config is a Python dict named `config` with these top-level sections:
@@ -73,7 +75,7 @@ Important gotchas:
 
 Order matters: `img_host_1` is primary, later hosts are fallbacks.
 
-- `img_host_1`..`img_host_5` (str): Image host names. Valid examples include `catbox`, `imgbb`, `imgbox`, `pixhost`, `lensdump`, `ptscreens`, `onlyimage`, `dalexni`, `zipline`, `midnightscene`, `passtheimage`, `seedpool_cdn`, `utppm`, `lostimg`.
+- `img_host_1`..`img_host_5` (str): Image host names. Valid examples include `catbox`, `freeimage`, `imgbb`, `imgbox`, `pixhost`, `lensdump`, `ptscreens`, `onlyimage`, `dalexni`, `zipline`, `midnightscene`, `passtheimage`, `seedpool_cdn`, `utppm`, `lostimg`.
 - `smart_image_host_selection` (bool, default `true`): Before uploads begin, prefer the first configured host accepted by every selected tracker that declares an image-host policy. Set it to `false` to retain the former per-tracker selection behavior. If there is no common host, normal per-tracker fallback and rehosting behavior is retained.
 - `image_upload_concurrency` (int): Maximum number of image uploads running at once. Set to `0` to use the image host default.
 - `image_upload_delay` (float): Minimum delay in seconds between starting image uploads.
@@ -83,6 +85,7 @@ Order matters: `img_host_1` is primary, later hosts are fallbacks.
 - `catbox_userhash` (str): Optional Catbox userhash. Leave blank for anonymous uploads.
 
 - `imgbb_api` (str): API key for imgbb.
+- `freeimage_api` (str): API key from your own freeimage.host account. Uploads are public and the host does not guarantee they stay online.
 - `lostimg_api` (str): API key for lostimg.
 - `lensdump_api` (str): API key for lensdump.
 - `ptscreens_api` (str): API key for ptscreens.
@@ -167,6 +170,7 @@ Implementation notes:
 ### Packs (season packs / multi-disc)
 
 - `multiScreens` (str): Screenshots per disc/episode when uploading packs to supported sites.
+- `pack_mediainfo` (bool): With `multiScreens` set to 0, still list each later episode/file with its MediaInfo (screenshots only for the first). Can be set per tracker.
 - `pack_thumb_size` (str): Thumbnail width for pack screenshots.
 - `charLimit` (str): UNIT3D season-pack description character limit cutoff.
 - `fileLimit` (str): Files to include before grouping additional files into spoiler blocks.
@@ -346,6 +350,13 @@ Implementation notes:
 - `post_upload_hooks` (list[str]): Trusted Python scripts in `STATE_DIR/custom_hooks` (Docker: `/state/custom_hooks`) to run after each item's upload flow. Each receives final metadata as JSON on standard input; its output is shown in the terminal.
 - `post_upload_inprocess_hooks` (list[str]): Trusted hooks in the same folder, loaded into Upload Assistant and called as `on_upload_finished(meta, config)`. They receive deep copies and can use the project logger directly.
 - `post_upload_hook_timeout` (number): Maximum seconds for each subprocess post-upload hook; defaults to 30. A failed hook does not fail the upload.
+- `notifications_enabled` (bool, default `False`): Send alerts to the configured notification services. See [Notifications](notifications.md).
+- `notification_events` (list[str]): Events to send: `upload_success` (not sent in `--debug` runs), `upload_failed`, `dupes_found` and `waiting_for_input` (WebUI and `--unattended --unattended-confirm` runs only).
+- `notification_timeout` (number, default `10`): Maximum seconds for each alert request, up to 30. Alerts are sent in the background and never affect the upload.
+- `notify_discord_webhook_url` (str): Discord webhook URL.
+- `notify_telegram_bot_token` / `notify_telegram_chat_id` (str): Telegram bot token and the chat to send to.
+- `notify_ntfy_server` / `notify_ntfy_topic` / `notify_ntfy_token` (str): ntfy server (default `https://ntfy.sh`), topic, and optional access token.
+- `notify_pushover_user_key` / `notify_pushover_app_token` (str): Pushover user key and application API token.
 - `show_upload_duration` (bool): Print how long each tracker upload took.
 - `print_tracker_messages` (bool): Print tracker API messages returned during upload.
 - `print_tracker_links` (bool): Print direct torrent links after upload.
@@ -475,9 +486,10 @@ Typical keys:
 - `qbit_cross_tag` / `qbit_cross_cat` (str): Tag/category applied when UA adds a cross-seed torrent. When empty, the normal qBittorrent tag/category rules apply.
 - `content_layout` (str): qBittorrent content layout for every torrent added through this client. Use `"Original"`, `"Subfolder"`, or `"NoSubfolder"` (default `"Original"`).
 - `linking` (str): `"symlink"`, `"hardlink"`, or empty to disable.
-- `allow_fallback` (bool): Fallback to original path injection if linking fails.
+- `allow_fallback` (bool): Fallback to original path injection if linking fails, including when no `linked_folder` matches the content's drive.
 - `linked_folder` (list[str]): Destination folder(s) for linked content. This is the top level directory that will contain the linked content.
 - `local_path` / `remote_path` (list[str]): Local/remote path mapping (docker/seedbox), matched case-insensitively. Local path is how UA sees the content, remote path is how the client sees the content.
+- `match_existing_content` (str): For a client that seeds its own copy of your files, such as a seedbox. Before adding, UA looks in this client for a complete torrent holding the same files (names and sizes) and seeds the new torrent from that torrent's folder, without path mapping or linking. `"prefer"` uses that copy when found and otherwise the path mapping; `"require"` adds the torrent to this client only when such a copy is found. Empty (default) always uses the path mapping. See [Seeding From a Second Client (Seedbox)](seeding-from-a-second-client.md).
 - `link_dir_name` (str): Optional single directory name for linked content. Path separators, parent traversal, absolute paths, and Windows drive/device names are rejected.
 - `torrent_storage_dir` (str, optional): Only needed if API searching doesn’t work. Falls back to search the client storage directory for existing torrents.
 

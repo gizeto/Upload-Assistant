@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable, Mapping
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeIs, cast
 
 import anitopy
 import cli_ui
@@ -22,6 +22,10 @@ from src.tvdb import TvdbData
 
 guessit_module: Any = cast(Any, guessit)
 GuessitFn = Callable[[str, dict[str, Any] | None], dict[str, Any]]
+
+
+def _is_obj_list(value: object) -> TypeIs[list[Any]]:
+    return isinstance(value, list)
 
 
 def guessit_fn(value: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -78,7 +82,8 @@ class SeasonEpisodeManager:
                     guess_year = ""
                 try:
                     guess_data = _guessit_data(video)
-                    season_guess = str(guess_data.get("season") or "")
+                    season_value = guess_data.get("season")
+                    season_guess = str(season_value) if season_value is not None else ""
                     if season_guess == guess_year:
                         if f"s{season_guess}" in video.lower():
                             season_int = int(season_guess)
@@ -87,7 +92,7 @@ class SeasonEpisodeManager:
                             season_int = 1
                             season = "S01"
                     else:
-                        season_int = int(guess_data.get("season") or 1)
+                        season_int = int(season_guess or 1)
                         season = "S" + str(season_int).zfill(2)
                 except Exception:
                     logger.info("[bold yellow]There was an error guessing the season number. Guessing S01. Use [bold green]--season #[/bold green] to correct if needed")
@@ -103,7 +108,7 @@ class SeasonEpisodeManager:
                 if len(filelist) == 1:
                     guess_data = _guessit_data(video)
                     episodes = guess_data.get("episode")
-                    if isinstance(episodes, list):
+                    if _is_obj_list(episodes):
                         episode = "".join(f"E{str(item).zfill(2)}" for item in episodes)
                         episode_int = _safe_int(episodes[0], 0) if episodes else 0
                     else:
@@ -164,9 +169,9 @@ class SeasonEpisodeManager:
                         try:
                             guess_data = _guessit_data(video)
                             episodes = parsed.get("episode_number", guess_data.get("episode", "1"))
-                            if not isinstance(episodes, list) and not str(episodes).isnumeric():
+                            if not _is_obj_list(episodes) and not str(episodes).isnumeric():
                                 episodes = guess_data.get("episode")
-                            if isinstance(episodes, list):
+                            if _is_obj_list(episodes):
                                 episodes_list = episodes
                                 episode_int = _safe_int(episodes_list[0], 1) if episodes_list else 1
                                 episode = "".join([f"E{str(_safe_int(item, 0)).zfill(2)}" for item in episodes_list])
@@ -203,7 +208,8 @@ class SeasonEpisodeManager:
                                     "[bold yellow]There was an error guessing the episode number. Guessing E01. Use [bold green]--episode #[/bold green] to correct if needed"
                                 )
 
-                            await asyncio.sleep(1.5)
+                            if not meta.unattended:
+                                await asyncio.sleep(1.5)
                     else:
                         episode = ""
                         episode_int = 0  # Ensure it's an integer
@@ -278,7 +284,8 @@ class SeasonEpisodeManager:
                                 season = "S01"
                             logger.info(f"[bold yellow]{meta.title} does not exist on thexem, guessing {season}")
                             logger.info(f"[bold yellow]If [green]{season}[/green] is incorrect, use --season to correct")
-                            await asyncio.sleep(3)
+                            if not meta.unattended:
+                                await asyncio.sleep(3)
                 else:
                     logger.info("[yellow]No matching AniList entry found; using standard season and episode parsing[/yellow]")
                     if not romaji and not eng_title:
@@ -533,7 +540,7 @@ class SeasonEpisodeManager:
         # Check if all files have the same group tag
         consistent_tags = len(tags_found) <= 1
 
-        result = {
+        result: dict[str, Any] = {
             "complete": is_complete,
             "missing_episodes": sorted(missing_episodes),
             "unexpected_episodes": sorted(unexpected_episodes),

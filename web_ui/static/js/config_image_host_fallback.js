@@ -3,10 +3,12 @@
   const IMAGE_HOSTS = Object.freeze([
     "catbox",
     "dalexni",
+    "freeimage",
     "imgbb",
     "imgbox",
     "lensdump",
     "lostimg",
+    "luminapix",
     "midnightscene",
     "onlyimage",
     "passtheimage",

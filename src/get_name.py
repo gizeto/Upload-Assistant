@@ -4,7 +4,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeIs, cast
 
 import anitopy
 import cli_ui
@@ -15,9 +15,18 @@ from src.cleanup import cleanup_manager
 from src.console import logger
 from src.meta import Meta
 from src.trackers.common import Common
+from src.xxx_lookup import generated_release_name
 
 guessit_module: Any = cast(Any, guessit)
 GuessitFn = Callable[[str, dict[str, Any] | None], dict[str, Any]]
+
+
+def _is_str_dict(value: object) -> TypeIs[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_obj_list(value: object) -> TypeIs[list[Any]]:
+    return isinstance(value, list)
 
 
 def guessit_fn(value: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -125,7 +134,7 @@ class NameManager:
         if active_trackers:
             region, distributor, trackers_to_remove = await self.missing_disc_info(meta, active_trackers)
             for tracker in trackers_to_remove:
-                if tracker in meta.trackers:
+                if _is_obj_list(meta.trackers) and tracker in meta.trackers:
                     meta.trackers.remove(tracker)
             if distributor and "SKIPPED" not in distributor:
                 meta.distributor = distributor
@@ -138,7 +147,6 @@ class NameManager:
         year = components.year
         resolution = components.resolution
         audio = components.audio
-        hardcoded_subs = components.hardcoded_subs
         service = components.service
         season = components.season
         episode = components.episode
@@ -179,7 +187,7 @@ class NameManager:
         if meta.manual_name is not None:
             name = str(meta.manual_name).strip()
         elif meta.category == "XXX":
-            release_name = str(meta.scene_name or meta.basename_no_ext or meta.uuid or meta.title)
+            release_name = generated_release_name(meta) or str(meta.scene_name or meta.basename_no_ext or meta.uuid or meta.title)
             name = release_name.replace(".", " ")
         elif meta.category == "MOVIE":  # MOVIE SPECIFIC
             if type == "DISC":  # Disk
@@ -202,10 +210,10 @@ class NameManager:
                 name = f"{title} {alt_title} {year} {edition} {hybrid} {repack} {resolution} {uhd} {source} {audio} {hdr} {video_encode}"
                 potential_missing = ["edition", "description"]
             elif type == "WEBDL":  # WEB-DL
-                name = f"{title} {alt_title} {year} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEB-DL {hardcoded_subs} {audio} {hdr} {video_encode}"
+                name = f"{title} {alt_title} {year} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEB-DL {audio} {hdr} {video_encode}"
                 potential_missing = ["edition", "service"]
             elif type == "WEBRIP":  # WEBRip
-                name = f"{title} {alt_title} {year} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEBRip {hardcoded_subs} {audio} {hdr} {video_encode}"
+                name = f"{title} {alt_title} {year} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEBRip {audio} {hdr} {video_encode}"
                 potential_missing = ["edition", "service"]
             elif type == "HDTV":  # HDTV
                 name = f"{title} {alt_title} {year} {edition} {repack} {resolution} {source} {audio} {video_encode}"
@@ -236,10 +244,10 @@ class NameManager:
                 name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {hybrid} {repack} {resolution} {uhd} {source} {audio} {hdr} {video_encode}"  # SOURCE
                 potential_missing = ["edition", "description"]
             elif type == "WEBDL":  # WEB-DL
-                name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEB-DL {hardcoded_subs} {audio} {hdr} {video_encode}"
+                name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEB-DL {audio} {hdr} {video_encode}"
                 potential_missing = ["edition", "service"]
             elif type == "WEBRIP":  # WEBRip
-                name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEBRip {hardcoded_subs} {audio} {hdr} {video_encode}"
+                name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {hybrid} {repack} {resolution} {uhd} {service} WEBRip {audio} {hdr} {video_encode}"
                 potential_missing = ["edition", "service"]
             elif type == "HDTV":  # HDTV
                 name = f"{title} {year} {alt_title} {season}{episode} {episode_title} {part} {edition} {repack} {resolution} {source} {audio} {video_encode}"
@@ -430,9 +438,9 @@ class NameManager:
     @staticmethod
     def _music_release_field(release: dict[str, Any], name: str, default: Any = "") -> Any:
         """Read a serialized MusicRelease field without its provenance."""
-        fields = release.get("fields", {})
-        value = fields.get(name, {}) if isinstance(fields, dict) else {}
-        return value.get("value", default) if isinstance(value, dict) else default
+        fields: object = release.get("fields")
+        value: object = fields.get(name) if _is_str_dict(fields) else None
+        return value.get("value", default) if _is_str_dict(value) else default
 
     @staticmethod
     def _music_codec(value: Any) -> str:
@@ -464,13 +472,14 @@ class NameManager:
 
     def extract_music_name(self, meta: Meta) -> str:
         """Build MUSIC names with the LST Discogs-based naming convention."""
-        release = meta.music_release if isinstance(meta.music_release, dict) else {}
+        release: dict[str, Any] = meta.music_release if _is_str_dict(meta.music_release) else {}
         artist = self._music_release_field(release, "artist", meta.artist)
         title = self._music_release_field(release, "album", meta.title)
         year = self._music_release_field(release, "release_year", self._music_release_field(release, "year", meta.year))
         source = self._music_source(self._music_release_field(release, "media", meta.source))
-        tracks = release.get("tracks", []) if isinstance(release.get("tracks"), list) else []
-        first_track = tracks[0] if tracks and isinstance(tracks[0], dict) else {}
+        raw_tracks = release.get("tracks", [])
+        tracks: list[Any] = raw_tracks if _is_obj_list(raw_tracks) else []
+        first_track: dict[str, Any] = tracks[0] if tracks and _is_str_dict(tracks[0]) else {}
         codec = self._music_codec(first_track.get("codec") or first_track.get("format") or meta.format or meta.type)
         parts = [str(artist), "-", str(title), str(year), source, codec]
 
@@ -551,7 +560,8 @@ class NameManager:
             if parsed_title:
                 return str(parsed_title), None, None
 
-        year_pattern = r"(18|19|20)\d{2}"
+        # A year stands alone: not part of 1920x1080, a CRC such as [AB2015CD], or a longer number.
+        year_pattern = r"(?<![A-Za-z0-9])(18|19|20)\d{2}(?![A-Za-z0-9])"
         res_pattern = r"\b(480|576|720|1080|2160)[pi]\b"
         type_pattern = r"(WEBDL|BluRay|REMUX|HDRip|Blu-Ray|Web-DL|webrip|web-rip|DVD|BD100|BD50|BD25|HDTV|UHD|HDR|DOVI|REPACK|Season)(?=[._\-\s]|$)"
         season_pattern = r"\bS(\d{1,3})\b"
@@ -600,12 +610,21 @@ class NameManager:
 
         else:
             date_match = re.search(date_pattern, folder_name)
-            year_match = re.search(year_pattern, folder_name)
-            res_match = re.search(res_pattern, folder_name, re.IGNORECASE)
+            res_match = re.search(res_pattern, folder_name, re.IGNORECASE) or re.search(r"(?<![A-Za-z0-9])\d{3,4}x\d{3,4}(?![A-Za-z0-9])", folder_name)
             season_pattern_match = re.search(season_pattern, folder_name, re.IGNORECASE)
             season_episode_match = re.search(season_episode_pattern, folder_name, re.IGNORECASE)
             extension_match = re.search(extension_pattern, folder_name, re.IGNORECASE)
             type_match = re.search(type_pattern, folder_name, re.IGNORECASE)
+
+            # The release year is the last year before the technical part of the name, so a
+            # year in the title is kept ("Blade Runner 2049 (2017)" -> year 2017).
+            year_matches = list(re.finditer(year_pattern, folder_name))
+            details_start = min(
+                (m.start() for m in (res_match, season_pattern_match, season_episode_match, extension_match, type_match) if m),
+                default=len(folder_name),
+            )
+            years_before_details = [m for m in year_matches if m.start() < details_start]
+            year_match = years_before_details[-1] if years_before_details else (year_matches[0] if year_matches else None)
 
             indices: list[tuple[str, int, str]] = []
             if date_match:

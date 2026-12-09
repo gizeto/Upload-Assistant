@@ -10,9 +10,11 @@
     book: "book-open",
     changelog: "history",
     config: "sliders-horizontal",
+    debug: "file-search",
     "file-structure": "folder",
     gamepad: "gamepad-2",
     help: "circle-help",
+    history: "archive",
     logout: "log-out",
     movie: "clapperboard",
     music: "music-2",
@@ -26,6 +28,7 @@
   });
   const STATS_ICON_MAP = Object.freeze({
     "activity-heatmap": "flame",
+    "after-upload": "hand-coins",
     "api-operations": "network",
     "artifact-activity": "boxes",
     "average-item-size": "chart-spline",
@@ -40,6 +43,8 @@
     "execution-source": "square-terminal",
     "external-operations": "globe",
     "hashing-io-avoided": "gauge",
+    "hashing-throughput": "chart-column-increasing",
+    "image-hosts": "images",
     "items-completed": "clipboard-check",
     "media-profile": "list-tree",
     "nzbs-created": "cloud-upload",
@@ -47,11 +52,13 @@
     "pioneering-rate": "flag",
     "screenshots-created": "image-plus",
     settings: "sliders-horizontal",
+    "stage-timing": "hourglass",
     "streaming-services": "circle-play",
     "successful-uploads": "upload",
     "torrents-created": "magnet",
     "unique-data-uploaded": "file-stack",
     "upload-flow": "workflow",
+    "upload-problems": "triangle-alert",
     "uploads-by-destination": "crosshair",
   });
 
@@ -341,30 +348,50 @@
 
   async function uaApiFetch(url, options = {}, retryOnAuthFail = true) {
     if (window.UAScreenshotMode) return window.UAScreenshotMode.apiFetch();
-    await loadCsrfToken();
-    const headers = { ...(options.headers || {}) };
-    if (uaCsrfToken) headers["X-CSRF-Token"] = uaCsrfToken;
-    const response = await fetch(url, {
-      ...options,
-      headers,
-      credentials: "same-origin",
-    });
-    if (
-      retryOnAuthFail &&
-      (response.status === 401 || response.status === 403)
-    ) {
-      // Attempt a single refresh and retry
-      clearCsrfToken();
-      await loadCsrfToken(true);
-      const headers2 = { ...(options.headers || {}) };
-      if (uaCsrfToken) headers2["X-CSRF-Token"] = uaCsrfToken;
-      return fetch(url, {
+    // One CSRF refresh and one password confirmation per call, in either
+    // order, so a stale token cannot hide the confirmation prompt.
+    let csrfRetried = !retryOnAuthFail;
+    let reauthRetried = !retryOnAuthFail;
+    for (;;) {
+      await loadCsrfToken();
+      const headers = { ...(options.headers || {}) };
+      if (uaCsrfToken) headers["X-CSRF-Token"] = uaCsrfToken;
+      const response = await fetch(url, {
         ...options,
-        headers: headers2,
+        headers,
         credentials: "same-origin",
       });
+      if (response.headers.get("X-UA-Reauth-Required") === "1") {
+        // Settings changes need a recent password confirmation. Pages that
+        // register a prompt ask for it once and repeat the request.
+        if (reauthRetried || typeof window.UAReauthPrompt !== "function") {
+          return response;
+        }
+        reauthRetried = true;
+        let info = {};
+        try {
+          info = await response.clone().json();
+        } catch (_error) {
+          info = {};
+        }
+        const confirmed = await window.UAReauthPrompt({
+          totpRequired: Boolean(info.totp_required),
+        });
+        if (!confirmed) return response;
+        continue;
+      }
+      if (
+        !csrfRetried &&
+        (response.status === 401 || response.status === 403)
+      ) {
+        // Attempt a single CSRF refresh and retry
+        csrfRetried = true;
+        clearCsrfToken();
+        await loadCsrfToken(true);
+        continue;
+      }
+      return response;
     }
-    return response;
   }
 
   async function requestUATrackerStatuses(trackerNames = null) {
@@ -556,6 +583,7 @@
   });
   const UA_TRACKER_SCOPES = new Set([
     "alpharatio",
+    "amigosshare",
     "anthelion",
     "beyondhd",
     "bithdtv",
@@ -567,11 +595,13 @@
     "filelist",
     "funfile",
     "greatposterwall",
+    "happyfappy",
     "hdbits",
     "hdspace",
     "hdtorrents",
     "immortalseed",
     "iptorrents",
+    "kufirc",
     "makingoff",
     "mteam",
     "nebulance",
@@ -581,6 +611,7 @@
     "ptp",
     "ptskit",
     "retroflix",
+    "simurg",
     "speedapp",
     "swarmazon",
     "torrentleech",
@@ -2198,8 +2229,54 @@
     );
   }
 
+  // History's "Upload again" hands a release path to the next Upload page
+  // load in the same tab. It stays out of the URL so paths do not reach
+  // browser history or access logs, and expires quickly so a later visit
+  // cannot pick up a handoff whose page load failed.
+  const UPLOAD_HANDOFF_KEY = "ua_history_upload_path";
+  const UPLOAD_HANDOFF_TTL_MS = 60 * 1000;
+  const uploadHandoff = Object.freeze({
+    // ``args`` optionally pre-fills the run's arguments (the Debug upload preview).
+    offer(path, now = Date.now(), args = "") {
+      try {
+        sessionStorage.setItem(
+          UPLOAD_HANDOFF_KEY,
+          JSON.stringify({ path: String(path), at: now, args: String(args) }),
+        );
+        return true;
+      } catch (_error) {
+        return false;
+      }
+    },
+    take(now = Date.now()) {
+      return this.takeRun(now).path;
+    },
+    takeRun(now = Date.now()) {
+      const none = { path: "", args: "" };
+      let raw = null;
+      try {
+        raw = sessionStorage.getItem(UPLOAD_HANDOFF_KEY);
+        sessionStorage.removeItem(UPLOAD_HANDOFF_KEY);
+      } catch (_error) {
+        return none;
+      }
+      try {
+        const { path, at, args } = JSON.parse(raw);
+        const age = now - Number(at);
+        return typeof path === "string" &&
+          age >= 0 &&
+          age <= UPLOAD_HANDOFF_TTL_MS
+          ? { path, args: typeof args === "string" ? args : "" }
+          : none;
+      } catch (_error) {
+        return none;
+      }
+    },
+  });
+
   // Expose as globals for non-module usage by existing scripts.
   if (typeof window !== "undefined") {
+    window.UAUploadHandoff = window.UAUploadHandoff || uploadHandoff;
     window.UAStorage = window.UAStorage || uaStorage;
     window.UAThemes = window.UAThemes || UA_THEMES;
     window.UAInterfaceStyles = window.UAInterfaceStyles || UA_INTERFACE_STYLES;

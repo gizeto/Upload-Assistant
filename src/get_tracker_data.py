@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, TypeIs, cast
 from urllib.parse import urlparse
 
 import cli_ui
@@ -25,6 +25,10 @@ from src.metadata_cache import is_cache_miss, tracker_metadata_cache_for
 from src.tracker_descriptions import description_fingerprint
 from src.trackermeta import TrackerMetaManager
 from src.trackersetup import tracker_class_map
+
+
+def _is_str_dict(val: object) -> TypeIs[dict[str, Any]]:
+    return isinstance(val, dict)
 
 
 class TrackerDataManager:
@@ -72,11 +76,12 @@ class TrackerDataManager:
             sort_keys=True,
         )
         cached = await cache.get(tracker_name.lower(), "torrent", cache_key) if use_cache else None
-        if use_cache and not is_cache_miss(cached) and isinstance(cached, dict):
-            cached_metadata = cached.get("metadata")
-            if isinstance(cached_metadata, dict):
+        if use_cache and not is_cache_miss(cached) and _is_str_dict(cached):
+            cached_dict = cached
+            cached_metadata = cached_dict.get("metadata")
+            if _is_str_dict(cached_metadata):
                 meta.update(cached_metadata)
-            match = bool(cached.get("match", False))
+            match = bool(cached_dict.get("match", False))
             logger.debug(f"[cyan]{tracker_name}: using cached metadata for torrent ID {tracker_id}.[/cyan]")
             return meta, match
 
@@ -137,12 +142,13 @@ class TrackerDataManager:
             if tracker_name == "BROADCASTHENET":
                 btn_id = candidate.get_tracker_id("BROADCASTHENET") or ""
                 trackers_config = self.config.get("TRACKERS", {})
-                btn_config = trackers_config.get("BROADCASTHENET", trackers_config.get("BTN", {})) if isinstance(trackers_config, dict) else {}
-                btn_api = btn_config.get("api_key") if isinstance(btn_config, dict) else None
-                btn_api = btn_api or self.default_config.get("btn_api")
+                trackers_dict = trackers_config if _is_str_dict(trackers_config) else {}
+                btn_config_raw = trackers_dict.get("BROADCASTHENET", trackers_dict.get("BTN", {}))
+                btn_config = btn_config_raw if _is_str_dict(btn_config_raw) else {}
+                btn_api = btn_config.get("api_key") or self.default_config.get("btn_api")
                 if not isinstance(btn_api, str) or not btn_api.strip():
                     return None
-                btn_api_url = btn_config.get("api_url", "https://api.broadcasthe.net/") if isinstance(btn_config, dict) else "https://api.broadcasthe.net/"
+                btn_api_url = btn_config.get("api_url", "https://api.broadcasthe.net/")
                 imdb, tvdb = await BtnIdManager.get_btn_torrents(btn_api, btn_id, str(btn_api_url))
                 if not (imdb or tvdb):
                     return None
@@ -214,31 +220,42 @@ class TrackerDataManager:
         meta.matched_tracker = tracker_name
 
     async def _review_explicit_tracker_description(self, meta: Meta, tracker_name: str, candidate: Meta) -> None:
-        """Allow an interactive run to edit the selected tracker description."""
+        """Show the selected tracker description and let an interactive run keep, edit or discard it.
+
+        Web UI runs also fill the Description panel's draft; editing happens in the panel there.
+        """
         if meta.unattended or not candidate.description:
             return
-        if os.environ.get("UA_WEBUI_ACTIVE"):
-            from src.description_review import load_review, save_review
+        from src.description_review import ReviewConflictError, load_review, review_version, save_review, seed_review
 
-            temp_dir = Path(meta.base_dir) / "tmp" / meta.uuid
+        webui = bool(os.environ.get("UA_WEBUI_ACTIVE"))
+        temp_dir = Path(meta.base_dir) / "tmp" / meta.uuid
+        shown = candidate.description
+        if webui:
             review = load_review(temp_dir)
-            if not isinstance(review.get("content"), str):
-                try:
-                    version = int(review.get("version", 0) or 0) + 1
-                except TypeError, ValueError:
-                    version = 1
-                await asyncio.to_thread(save_review, temp_dir, candidate.description, version)
-            return
-        logger.info(f"Selected description from {tracker_name}:\n{candidate.description[:1000]}", extra={"markup": False})
+            if "content" in review and review["content"] is None:
+                # A discard from an earlier run of this release (tmp/ is reused); the panel never
+                # writes one. Start this review from the tracker text, unless a panel save wins.
+                with contextlib.suppress(ReviewConflictError):
+                    await asyncio.to_thread(save_review, temp_dir, candidate.description, expected_version=review_version(review))
+            # Locked check-and-write: a Description panel save landing in between keeps its text.
+            await asyncio.to_thread(seed_review, temp_dir, candidate.description)
+            # The panel may already hold an edited draft; "keep" uploads that, so show it.
+            saved = load_review(temp_dir).get("content")
+            if isinstance(saved, str):
+                shown = saved
+        logger.info(f"Selected description from {tracker_name}:\n{shown[:1000]}", extra={"markup": False})
+        question, buttons = webui_events.letter_prompt([("e", "edit"), ("d", "discard")], "keep it")
         with webui_events.field_prompt(
             "Tracker description",
-            {"Tracker": tracker_name, "Description": candidate.description[:1000]},
+            {"Tracker": tracker_name, "Description": shown[:1000]},
             focus="Description",
-            actions=[("", "Keep it"), ("e", "Edit"), ("d", "Discard")],
+            hint="Open the Description panel to edit it before uploading." if webui else "",
+            actions=buttons,
         ):
-            choice = await prompt_in_thread(cli_ui.ask_string, "\nEnter 'e' to edit, 'd' to discard the description, or press Enter to keep it: ")
+            choice = await prompt_in_thread(cli_ui.ask_string, "\n" + question)
         choice = (choice or "").strip().lower()
-        if choice == "e":
+        if choice == "e" and webui_events.editor_available():
             edited = await asyncio.to_thread(click.edit, candidate.description)
             if edited is not None:
                 candidate.description = str(edited).strip()
@@ -249,6 +266,12 @@ class TrackerDataManager:
             candidate.description = ""
             candidate.saved_description = False
             candidate.description_provenance = {**candidate.description_provenance, "discarded": True}
+            if webui:
+                # A tombstone, not an empty draft: apply_saved_draft then leaves a --description or
+                # template alone, and a panel save still in flight fails its version check.
+                from src.description_review import discard_review
+
+                await asyncio.to_thread(discard_review, temp_dir)
 
     async def get_tracker_timestamps(self, base_dir: str | None = None) -> dict[str, float]:
         """Get tracker timestamps from the log file"""
@@ -494,18 +517,18 @@ class TrackerDataManager:
                     is_tracker_comment = False
                     comment = str(comment_data.get("comment", ""))
                     # Dynamically build tracker hosts
-                    tracker_hosts = {}
+                    tracker_hosts: dict[str, str] = {}
                     for name in api_trackers:
-                        hostname = ""
+                        hostname: str = ""
                         if name in tracker_class_map:
                             with contextlib.suppress(Exception):
                                 tracker_instance = tracker_class_map[name](self.config)
                                 base_url = getattr(tracker_instance, "base_url", "")
-                                if base_url:
+                                if isinstance(base_url, str) and base_url:
                                     hostname = urlparse(base_url).hostname or ""
                         if not hostname:
                             announce_url = self.config.get("TRACKERS", {}).get(name, {}).get("announce_url", "")
-                            if announce_url:
+                            if isinstance(announce_url, str) and announce_url:
                                 hostname = urlparse(announce_url).hostname or ""
                         if hostname:
                             tracker_hosts[name] = hostname.lower()
@@ -553,9 +576,10 @@ class TrackerDataManager:
                     cache = tracker_metadata_cache_for(meta.base_dir, self.config)
                     cache_key = json.dumps({"id": tracker_id}, sort_keys=True)
                     cached = await cache.get(tracker_name.lower(), "region_distributor", cache_key)
-                    if not is_cache_miss(cached) and isinstance(cached, dict):
-                        cached_metadata = cached.get("metadata")
-                        if isinstance(cached_metadata, dict):
+                    if not is_cache_miss(cached) and _is_str_dict(cached):
+                        cached_dict = cached
+                        cached_metadata = cached_dict.get("metadata")
+                        if _is_str_dict(cached_metadata):
                             meta.update(cached_metadata)
                         logger.debug(f"[cyan]{tracker_name}: using cached region/distributor data for torrent ID {tracker_id}.[/cyan]")
                     else:

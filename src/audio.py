@@ -10,7 +10,7 @@ from typing import Any, cast
 import cli_ui
 import langcodes
 
-from src import webui_events
+from src import language_names, webui_events
 from src.console import logger
 from src.meta import Meta
 from src.trackers.common import Common
@@ -117,10 +117,9 @@ def handle_atmos_channel_count(channels: int, channel_layout: str) -> str:
     # Parse the layout to count bed and height channels
     bed_channels, lfe_count, height_channels = parse_atmos_layout(channel_layout)
 
+    # Release names give only the bed layer: 7.1.4 is named 7.1, and the height channels are left out
     if height_channels > 0:
-        if lfe_count > 0:
-            return f"{bed_channels}.{lfe_count}.{height_channels}"
-        return f"{bed_channels}.0.{height_channels}"
+        return f"{bed_channels}.{lfe_count}"
     # Fallback to standard counting
     return parse_channel_layout(channels, channel_layout)
 
@@ -590,15 +589,15 @@ def bloated_check(meta: Meta, audio_languages: Sequence[str] | str, is_eng_origi
             clean_lang = audio_language.split("-")[0].split("_")[0].strip().lower()
             if clean_lang:
                 lang = langcodes.Language.get(clean_lang)
-                language_display = lang.display_name()
+                language_display = language_names.display_name(lang)
         except (LookupError, AttributeError, ValueError) as e:
             # Silently fall back to the original language code
             logger.debug(f"[yellow]Debug: Unable to convert language code '{audio_language}' to full name: {e}[/yellow]")
 
         # Separate trackers that don't allow bloat at all vs those that just warn
         # Only remove trackers if this is an English original with English and non-English tracks
-        not_allowed_trackers = []
-        warning_trackers = []
+        not_allowed_trackers: list[str] = []
+        warning_trackers: list[str] = []
 
         if is_eng_original_with_non_eng:
             for tracker in trackers_to_warn:
@@ -646,8 +645,8 @@ def bloated_check(meta: Meta, audio_languages: Sequence[str] | str, is_eng_origi
 
 
 def dts_core_additional_check(meta: Meta) -> None:
-    mediainfo_tracks = meta.mediainfo.get("media", {}).get("track") or []
-    audio_tracks = [track for track in mediainfo_tracks if track.get("@type") == "Audio"]
+    mediainfo_tracks = cast(list[dict[str, Any]], meta.mediainfo.get("media", {}).get("track") or [])
+    audio_tracks: list[dict[str, Any]] = [track for track in mediainfo_tracks if track.get("@type") == "Audio"]
     warned_once = False
     # Iterate pairs once (i < j) to avoid duplicate comparisons
     n = len(audio_tracks)

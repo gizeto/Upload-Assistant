@@ -2,22 +2,75 @@ name: PR validation
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 permissions:
   contents: read
 
+# A new push to the same pull request supersedes the previous run.
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  python-compatibility:
-    name: Python 3.14 compatibility
+  changes:
+    name: Detect Docker-relevant changes
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - name: Check changed files
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Build the image only when files that shape it change. If the file list
+          # cannot be read, build anyway rather than skip the validation.
+          docker=true
+          if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename'); then
+            if ! grep -qE '^(Dockerfile|\.dockerignore|requirements\.txt|uv\.lock|pyproject\.toml|bin/|scripts/docker-entrypoint\.sh|\.github/workflows/pr-validation\.yml)' <<<"$files"; then
+              docker=false
+            fi
+          fi
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Ruff lint and format
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.14
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      # Pinned so a new Ruff release cannot fail pull requests that did not change.
+      - name: Check lint rules
+        run: uvx ruff@0.16.4 check --output-format=github
+
+      - name: Check formatting
+        run: uvx ruff@0.16.4 format --check --diff
+
+  python-compatibility:
+    name: Python ${{ matrix.python }} compatibility
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
@@ -66,11 +119,13 @@ jobs:
         run: python -m compileall src web_ui upload.py
 
   tests:
-    name: Pytest (${{ matrix.os }})
+    name: Pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
+        os: [Ubuntu, Windows]
+        python: ["3.14", "3.15"]
         include:
           - os: Ubuntu
             runner: ubuntu-24.04
@@ -80,10 +135,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.14
+      - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt pytest pytest-asyncio
@@ -95,7 +150,8 @@ jobs:
 
   docker-build:
     name: Docker build validation (${{ matrix.arch }})
-    needs: python-compatibility
+    needs: [changes, python-compatibility]
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -122,6 +178,7 @@ jobs:
           file: ./Dockerfile
           platforms: ${{ matrix.platform }}
           provenance: false
-          cache-from: type=gha,scope=pr-webui-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=pr-webui-${{ matrix.arch }}
+          # No GitHub Actions cache here: each pull request gets its own cache
+          # scope that no other pull request can read, so a mode=max export
+          # only filled the 10 GB repository quota with ~1 GB of layers per build.
           push: false

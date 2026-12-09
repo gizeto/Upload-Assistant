@@ -7,20 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from src.console import logger
+from src.css_colors import CSS4_COLORS
 from src.meta import Meta
 
 
 @cache
-def _css4_colors() -> dict[str, str]:
-    # Imported lazily: matplotlib is slow to import and only a few trackers need color conversion.
-    from matplotlib.colors import CSS4_COLORS
-
-    return dict(CSS4_COLORS)
-
-
-@cache
 def _css4_colors_by_hex() -> dict[str, str]:
-    return {color_hex.lower(): color_name for color_name, color_hex in _css4_colors().items()}
+    return {color_hex.lower(): color_name for color_name, color_hex in CSS4_COLORS.items()}
 
 
 _INLINE_OPEN = r"(?:\[(?:b|i|u|small|size=\d+|color=[^\]]*|font=[^\]]*)\]\s*)*"
@@ -87,6 +80,16 @@ UPLOAD_TOOL_SIGNATURES: dict[str, tuple[str, ...]] = {
     "Only-Uploader": (_signature(r"\[url=https?://github\.com/edge20200/Only-Uploader/?\]" + _URL_BODY),),
     "MAGUS": (_signature(r"\[url=https?://dailyusetools\.com/MAGUS/?\]" + _URL_BODY),),
 }
+
+
+def _quoted(core: str) -> str:
+    """Match core with its inline formatting, and its own quote block when it fills one."""
+    return rf"\[quote\]\s*{_INLINE_OPEN}(?:{core}){_INLINE_CLOSE}\s*\[/quote\]|{_INLINE_OPEN}(?:{core}){_INLINE_CLOSE}"
+
+
+# Notes that the source upload's screenshots were tonemapped. A run that tonemaps
+# adds its own tonemapped_header, so an imported note is only a duplicate.
+TONEMAPPED_NOTES: tuple[str, ...] = (_quoted(r"Foi\s+feito\s+o\s+mapeamento\s+de\s+tonalidade\s+nas\s+screenshots\b[^\[]*?\bcores\s+reais\s+do\s+v[íi]deo\.?"),)
 
 
 # Bold - KEEP
@@ -527,7 +530,7 @@ class BBCODE:
             spoiler_placeholders.append(spoilers[i])
 
         # Get Images from [img] tags, checking if they're wrapped in [url] tags
-        imagelist: list[dict[str, Any]] = []
+        imagelist: list[dict[str, str]] = []
 
         # First, find images wrapped in URL tags: [url=web_url][img]img_url[/img][/url]
         url_img_pattern = r"\[url=(https?://[^\]]+)\]\[img[^\]]*\](.*?)\[/img\]\[/url\]"
@@ -637,8 +640,8 @@ class BBCODE:
         return desc, imagelist
 
     def remove_known_boilerplate(self, desc: str) -> str:
-        """Remove release group boilerplate and upload tool signatures."""
-        for patterns in (*RELEASE_GROUP_BOILERPLATE.values(), *UPLOAD_TOOL_SIGNATURES.values()):
+        """Remove release group boilerplate, upload tool signatures and tonemapped notes."""
+        for patterns in (*RELEASE_GROUP_BOILERPLATE.values(), *UPLOAD_TOOL_SIGNATURES.values(), TONEMAPPED_NOTES):
             for pattern in patterns:
                 desc = re.sub(pattern, "", desc, flags=re.IGNORECASE)
         return desc
@@ -692,7 +695,7 @@ class BBCODE:
 
         def convert(match: re.Match[str]) -> str:
             color_name = match.group(1).strip().lower()
-            color_hex = _css4_colors().get(color_name)
+            color_hex = CSS4_COLORS.get(color_name)
             return f"[color={color_hex.lower()}]" if color_hex else match.group(0)
 
         return re.sub(r"\[color=([^\]]+)\]", convert, desc, flags=re.IGNORECASE)
@@ -778,6 +781,36 @@ class BBCODE:
         Removes [sub] tags
         """
         return desc.replace("[sub]", "").replace("[/sub]", "")
+
+    def convert_for_gazelle_parser(self, desc: str, *, supports_hr: bool = False) -> str:
+        """Rewrite tags that the Gazelle BBCode parser shows as raw text (checked with docs/bbcode-benchmark.txt)."""
+        if not supports_hr:
+            desc = re.sub(r"\[/?hr\]", "", desc, flags=re.IGNORECASE)
+        desc = self.remove_img_resize(desc)
+        # [code] is an inline element that collapses spaces, so MediaInfo-like columns need [pre].
+        desc = self.convert_code_to_pre(desc)
+        desc = re.sub(r"\[(/?)strike\]", r"[\1s]", desc, flags=re.IGNORECASE)
+        desc = re.sub(r'\[url="([^"\]]+)"\]', r"[url=\1]", desc, flags=re.IGNORECASE)
+        desc = re.sub(
+            r"\[color=#([0-9a-f])([0-9a-f])([0-9a-f])\]",
+            lambda m: "[color=#" + "".join(c * 2 for c in m.groups()).lower() + "]",
+            desc,
+            flags=re.IGNORECASE,
+        )
+        desc = re.sub(r"\[th\](.*?)\[/th\]", r"[td][b]\1[/b][/td]", desc, flags=re.IGNORECASE | re.DOTALL)
+        desc = re.sub(r"\[li\]", "[*]", desc, flags=re.IGNORECASE)
+        desc = re.sub(r"\[align=justify\](.*?)\[/align\]", r"\1", desc, flags=re.IGNORECASE | re.DOTALL)
+        return re.sub(r"\[/?(?:list(?:=[^\]]*)?|font(?:=[^\]]*)?|ul|ol|li|indent|note|sup|sub)\]", "", desc, flags=re.IGNORECASE)
+
+    def convert_videos_to_youtube_ids(self, desc: str) -> str:
+        """Embed YouTube links as [youtube]id and link any other [video] URL, for parsers that only embed ids."""
+        desc = re.sub(
+            r"\[(youtube|video)\]\s*https?://(?:www\.|m\.)?(?:youtube\.com/watch\?v=|youtu\.be/)([\w-]{11})[^\[]*\[/\1\]",
+            r"[youtube]\2[/youtube]",
+            desc,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(r"\[video\]\s*([^\[]+?)\s*\[/video\]", r"[url]\1[/url]", desc, flags=re.IGNORECASE)
 
     def remove_list(self, desc: str) -> str:
         """

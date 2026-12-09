@@ -3,6 +3,7 @@ import asyncio
 import json
 import platform
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -16,12 +17,15 @@ from src.cogs.redaction import Redaction
 from src.console import logger
 from src.get_desc import DescriptionBuilder
 from src.meta import Meta
+from src.rehostimages import ImageHostPolicy
 from src.slot_rules.profile import DISC, kind_from_type_label
 from src.trackers.common import Common
 from src.trackers.naming import add_incomplete_pack_marker
 
 type QueryValue = str | int | float | bool | None
 type ParamsList = list[tuple[str, QueryValue]]
+type FilePart = tuple[str, bytes, str]
+type MultipartFiles = list[tuple[str, FilePart]]
 
 # Upper bound on per-torrent detail requests made by one duplicate search.
 MAX_TORRENT_DETAIL_REQUESTS = 10
@@ -43,6 +47,9 @@ class UNIT3D:
     # gets only the upload's type and resolution; slot rules get the whole title
     # through ``meta["<TRACKER>_title_releases"]``.
     search_whole_title: bool = False
+    # UNIT3D stores descriptions in a MySQL TEXT column, which holds 65,535 bytes.
+    # None for sites that widened the column.
+    max_description_bytes: int | None = 65535
 
     def __init__(self, config: dict[str, Any], tracker_name: str):
         self.config = config
@@ -301,13 +308,65 @@ class UNIT3D:
         return {"name": add_incomplete_pack_marker(meta.name, meta, self.tracker)}
 
     async def get_description(self, meta: Meta) -> Any:
+        # Pack screenshots are hosted while the description is built: follow the tracker's host policy.
+        policy = getattr(self, "image_host_policy", None)
         return {
             "description": await DescriptionBuilder(self.tracker, self.config).general_description_generator(
                 meta,
                 mediainfo=False,
                 nfo=False,
+                approved_image_hosts=policy.approved_image_hosts if isinstance(policy, ImageHostPolicy) else None,
+                image_host_mapping=policy.url_host_mapping if isinstance(policy, ImageHostPolicy) else None,
             )
         }
+
+    def fit_description(self, meta: Meta, description: str) -> str:
+        """Drop the MediaInfo of later discs, last disc first, until the description fits the column."""
+        limit = self.max_description_bytes
+        if not limit or len(description.encode("utf-8")) <= limit:
+            return description
+
+        builder = DescriptionBuilder(self.tracker, self.config)
+
+        def formatted_blocks(disc: dict[str, Any]) -> list[str]:
+            # Whole spoiler blocks keep the BBCode balanced; match them as the tracker formatting left them.
+            return [builder.tracker_specific_formats(self.tracker, block) for block in DescriptionBuilder.disc_mediainfo_blocks(disc)]
+
+        # Later discs follow the first disc's MediaInfo, so identical MediaInfo never matches the first disc.
+        later_start = 0
+        for block in formatted_blocks(meta.discs[0]) if meta.discs else []:
+            index = description.find(block)
+            if index != -1:
+                later_start = max(later_start, index + len(block))
+
+        dropped = 0
+        for disc in reversed(meta.discs[1:]):
+            found = False
+            for block in formatted_blocks(disc):
+                index = description.rfind(block, later_start)
+                if index == -1:
+                    continue
+                # A BDMV spoiler title is the disc's only label above its screenshots, so keep the name.
+                replacement = str(disc.get("name", "BDINFO")) if disc["type"] == "BDMV" else ""
+                head = description[:index].rstrip(" ")
+                tail = description[index + len(block) :].lstrip(" ")
+                if not replacement:
+                    # Collapse only the blank lines around the cut; the rest of the description keeps its formatting.
+                    newlines = len(head) - len(head.rstrip("\n")) + len(tail) - len(tail.lstrip("\n"))
+                    head, tail = head.rstrip("\n") + "\n" * min(newlines, 2), tail.lstrip("\n")
+                description = head + replacement + tail
+                found = True
+            if found:
+                dropped += 1
+                if len(description.encode("utf-8")) <= limit:
+                    break
+
+        size = len(description.encode("utf-8"))
+        if dropped:
+            logger.info(f"{self.tracker}: [yellow]Description exceeded {limit} bytes; removed the MediaInfo of {dropped} later disc(s).[/yellow]")
+        if size > limit:
+            logger.warning(f"{self.tracker}: [yellow]Description is {size} bytes, above the {limit}-byte limit; the upload may be rejected.[/yellow]")
+        return description
 
     async def get_mediainfo(self, meta: Meta) -> dict[str, str]:
         if meta.bdinfo or (meta.category in ["GAME", "BOOK"] and not meta.audiobook):
@@ -535,9 +594,19 @@ class UNIT3D:
 
     async def get_data(self, meta: Meta, preview: bool = False) -> dict[str, str]:
         """Build the upload form; a ``preview`` leaves out the description, MediaInfo and BDInfo."""
+        return await self._build_data(meta, preview)
+
+    async def _build_data(
+        self,
+        meta: Meta,
+        preview: bool,
+        *,
+        description_builder: Callable[[Meta], Awaitable[dict[str, str]]] | None = None,
+    ) -> dict[str, str]:
+        describe = description_builder or self.get_description
         results = await asyncio.gather(
             self.get_name(meta),
-            *(() if preview else (self.get_description(meta), self.get_mediainfo(meta), self.get_bdinfo(meta))),
+            *(() if preview else (describe(meta), self.get_mediainfo(meta), self.get_bdinfo(meta))),
             self.get_category_id(meta),
             self.get_type_id(meta),
             self.get_resolution_id(meta),
@@ -566,6 +635,9 @@ class UNIT3D:
         merged: dict[str, str] = {}
         for r in results:
             merged.update(r)
+
+        if isinstance(merged.get("description"), str):
+            merged["description"] = self.fit_description(meta, merged["description"])
 
         # Handle exclusive flag centrally for all UNIT3D trackers
         # Priority: meta.exclusive > tracker config > default (not set)
@@ -635,7 +707,7 @@ class UNIT3D:
             deferred["mediainfo"] = "Read from the MediaInfo report at upload time"
         return payload_preview.describe(self.tracker, data, await self.get_payload_specs(meta), deferred=deferred)
 
-    async def get_image_file(self, image_path: str | Path, max_size: int | None = None) -> tuple[str, bytes, str] | None:
+    async def get_image_file(self, image_path: str | Path, max_size: int | None = None) -> FilePart | None:
         """Read an image unchanged and return it with a content type verified from its signature."""
         path = Path(image_path)
         try:
@@ -669,8 +741,8 @@ class UNIT3D:
         extension, media_type = image_type
         return (f"{path.stem}{extension}", image_bytes, media_type)
 
-    async def get_additional_files(self, meta: Meta) -> dict[str, tuple[str, bytes, str]]:
-        files: dict[str, tuple[str, bytes, str]] = {}
+    async def get_additional_files(self, meta: Meta) -> dict[str, FilePart]:
+        files: dict[str, FilePart] = {}
         base_dir = meta.base_dir
         uuid = meta.uuid
         specified_dir = Path(base_dir) / "tmp" / uuid
@@ -699,15 +771,19 @@ class UNIT3D:
 
         return files
 
+    async def get_upload_payload(self, meta: Meta) -> tuple[dict[str, str], MultipartFiles]:
+        """Build form fields and file parts, allowing trackers to repeat multipart names."""
+        return await self.get_data(meta), list((await self.get_additional_files(meta)).items())
+
     async def upload(self, meta: Meta) -> bool:
-        data = payload_preview.apply_payload_edits(meta, self.tracker, await self.get_data(meta))
+        fields, attachments = await self.get_upload_payload(meta)
+        data = payload_preview.apply_payload_edits(meta, self.tracker, fields)
         torrent_file_path = await self.common.get_base_torrent_path(meta, self.tracker, self.tracker_config)
         if torrent_file_path is None:
             raise FileNotFoundError("No selected base torrent is available")
         async with aiofiles.open(torrent_file_path, "rb") as f:
             torrent_bytes = await f.read()
-        files = {"torrent": ("torrent.torrent", torrent_bytes, "application/x-bittorrent")}
-        files.update(await self.get_additional_files(meta))
+        files = [("torrent", ("torrent.torrent", torrent_bytes, "application/x-bittorrent")), *attachments]
         headers = {
             "User-Agent": f"{meta.ua_name} {meta.current_version} ({platform.system()} {platform.release()})",
             "authorization": f"Bearer {self.api_key}",
@@ -800,11 +876,11 @@ class UNIT3D:
 
             if post_succeeded:
                 # Download is outside the retry loop — a POST timeout/error cannot cause re-submission
-                await self.common.download_tracker_torrent(meta, self.tracker, headers=headers, downurl=download_url)
+                await self.common.download_tracker_torrent(meta, self.tracker, headers=headers, downurl=download_url or "")
                 return True
         else:
             logger.info(f"{self.tracker}: Request Data:")
-            logger.info(Redaction.redact_private_info(data))
+            logger.info(Redaction.redact_private_info(data), extra={"markup": False})
             meta.tracker_status[self.tracker]["status_message"] = f"Debug mode enabled, not uploading: {self.tracker}."
             await self.common.create_torrent_for_upload(
                 meta,
