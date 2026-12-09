@@ -413,6 +413,7 @@ async def get_tmdb_id(
     category_str: str = str(new_category or category_value or "MOVIE")
     original_category: str = category_str
     category = category_str
+    numbered_episode = bool(category == "TV" and untouched_filename and "episode" in guessit_fn(untouched_filename))
     if final_attempt is None:
         final_attempt = False
     if attempted:
@@ -430,6 +431,7 @@ async def get_tmdb_id(
         final_attempt: bool | None = None,
         new_category: str | None = None,
         unattended: bool = False,
+        match_episode_year: bool = False,
     ) -> tuple[int, str]:
         _ = untouched_filename
         _ = path
@@ -464,7 +466,7 @@ async def get_tmdb_id(
                     params: dict[str, Any] = {"api_key": tmdb_api_key, "query": filename, "language": "en-US", "include_adult": "true"}
 
                     if search_year:
-                        params["first_air_date_year"] = str(search_year)
+                        params["year" if match_episode_year else "first_air_date_year"] = str(search_year)
 
                     response = await client.get(f"{TMDB_BASE_URL}/search/tv", params=params)
                     try:
@@ -478,8 +480,8 @@ async def get_tmdb_id(
                 # Check if results were found
                 results = typing_cast(list[dict[str, Any]], search_results.get("results", []))
                 if results:
-                    # Filter results by year if search_year is provided
-                    if search_year:
+                    # The API already filters by episode air year, which may be much later than the premiere.
+                    if search_year and not match_episode_year:
 
                         def get_result_year(result: dict[str, Any]) -> int:
                             return int((result.get("release_date") or result.get("first_air_date") or "0000")[:4] or 0)
@@ -495,7 +497,7 @@ async def get_tmdb_id(
                     if len(limited_results) > 1:
                         filename_norm = await normalize_title(filename)
                         secondary_norm = await normalize_title(secondary_title) if secondary_title else None
-                        search_year_int = int(search_year) if search_year else 0
+                        search_year_int = int(search_year) if search_year and not match_episode_year else 0
 
                         # Find all exact matches (title and year)
                         exact_matches: list[dict[str, Any]] = []
@@ -842,6 +844,14 @@ async def get_tmdb_id(
         if result and result != (0, category):
             return result
 
+    if numbered_episode and search_year:
+        logger.debug("[yellow]Retrying TMDb TV search with episode air dates...[/yellow]")
+        tmdb_id, matched_category = await search_tmdb_id(
+            filename, search_year, category, debug=debug, secondary_title=secondary_title, unattended=unattended, match_episode_year=True
+        )
+        if tmdb_id:
+            return tmdb_id, matched_category
+
     # Try searching with year + 1 if search_year is provided
     if not search_results.get("results"):
         try:
@@ -858,8 +868,8 @@ async def get_tmdb_id(
             if result and result != (0, category):
                 return result
 
-    # Try switching category
-    if not search_results.get("results"):
+    # Numbered TV episodes keep their category during automatic title searches.
+    if not numbered_episode and not search_results.get("results"):
         new_category = "TV" if category == "MOVIE" else "MOVIE"
         logger.debug(f"[bold yellow]Switching category to {new_category} and retrying...[/bold yellow]")
         result = await search_tmdb_id(
